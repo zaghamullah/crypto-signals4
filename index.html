@@ -198,7 +198,8 @@ function sheet(sym){
   }
   h+=`<p class="note">Analysis only, not financial advice. Signals can be wrong.</p>`;
   $("#shm").innerHTML=h;$("#sh").hidden=false;$("#sh").scrollTop=0;document.body.style.overflow="hidden";
-  draw(sym,tf,lv?[{n:"Entry",p:lv.entry,c:"--ink"},{n:"Stop",p:lv.sl,c:"--neg"},{n:"Target",p:lv.tp,c:"--pos"}]:[]);
+  draw(sym,tf,[...(lv?[{n:"Entry",p:lv.entry,c:"--ink"},{n:"Stop",p:lv.sl,c:"--neg"},{n:"Target",p:lv.tp,c:"--pos"}]:[]),
+    ...(price>0?[{n:"Current",p:price,c:"--gold"}]:[])]);
 }
 
 async function klines(sym,itv){

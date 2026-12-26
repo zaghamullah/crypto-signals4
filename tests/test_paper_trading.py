@@ -48,6 +48,34 @@ class PaperTradingLedgerTests(unittest.TestCase):
         self.assertEqual(loaded.get_signal("sig-exp")["status"], "expired")
         self.assertEqual(loaded.closed_trades[0]["signal_id"], "sig-exp")
 
+    def test_adjust_levels_updates_signal_and_records_before_after_audit(self):
+        ledger = PaperTradingLedger()
+        ledger.record_signal("sig-adjust", "BTCUSDT", "BUY", 100, 90, 120, "2026-03-01T00:00:00Z")
+        ledger.open_signal("sig-adjust", 1, "2026-03-01T00:01:00Z")
+
+        updated = ledger.adjust_levels("BTCUSDT", stop_loss=95, at="2026-03-01T00:02:00Z")
+
+        self.assertEqual((updated["stop_loss"], updated["take_profit"]), (95, 120))
+        self.assertEqual(ledger.get_signal("sig-adjust")["stop_loss"], 95)
+        event = ledger.audit_log[-1]
+        self.assertEqual(event["event"], "levels_adjusted")
+        self.assertEqual(event["details"]["before"], {"stop_loss": 90, "take_profit": 120})
+        self.assertEqual(event["details"]["after"], {"stop_loss": 95, "take_profit": 120})
+        self.assertEqual(PaperTradingLedger.from_dict(ledger.to_dict()).open_trades["BTCUSDT"]["stop_loss"], 95)
+        with self.assertRaisesRegex(ValueError, "previous signal update"):
+            ledger.adjust_levels("BTCUSDT", take_profit=125, at="2026-03-01T00:01:00Z")
+
+    def test_invalid_level_adjustment_leaves_position_unchanged(self):
+        ledger = PaperTradingLedger()
+        ledger.open_trade("BTCUSDT", "BUY", 100, 1, 90, 120, "2026-03-01T00:00:00Z")
+        prior_audit = ledger.audit_log
+
+        with self.assertRaisesRegex(ValueError, "BUY trades require"):
+            ledger.adjust_levels("BTCUSDT", stop_loss=121, at="2026-03-01T00:01:00Z")
+
+        self.assertEqual(ledger.open_trades["BTCUSDT"]["stop_loss"], 90)
+        self.assertEqual(ledger.audit_log, prior_audit)
+
     def test_lifecycle_and_audit_log_survive_file_round_trip(self):
         ledger = PaperTradingLedger()
         ledger.record_signal("sig-1", "BTCUSDT", "BUY", 100, 90, 120, "2026-03-01T00:00:00Z")

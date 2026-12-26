@@ -245,6 +245,32 @@ class PaperTradingLedger:
         })
         return copy.deepcopy(self._open_trades[symbol])
 
+    def adjust_levels(self, symbol, stop_loss=None, take_profit=None, at=None):
+        symbol = _symbol(symbol)
+        if symbol not in self._open_trades:
+            raise KeyError(f"no open trade for {symbol}")
+        trade = self._open_trades[symbol]
+        stop = trade["stop_loss"] if stop_loss is None else _number(stop_loss, "stop_loss")
+        target = trade["take_profit"] if take_profit is None else _number(take_profit, "take_profit")
+        _, _, _, stop, target = self._validate_setup(
+            symbol, trade["side"], trade["entry_price"], stop, target,
+        )
+        at = _timestamp(at)
+        if at < trade["opened_at"]:
+            raise ValueError("adjustment time cannot be earlier than opened_at")
+        if trade["signal_id"] is not None and at < self._signals[trade["signal_id"]]["updated_at"]:
+            raise ValueError("adjustment time cannot precede the previous signal update")
+
+        before = {"stop_loss": trade["stop_loss"], "take_profit": trade["take_profit"]}
+        trade.update(stop_loss=stop, take_profit=target)
+        self._append_audit("levels_adjusted", at, symbol, trade["signal_id"], {
+            "before": before, "after": {"stop_loss": stop, "take_profit": target},
+        })
+        if trade["signal_id"] is not None:
+            signal = self._signals[trade["signal_id"]]
+            signal.update(stop_loss=stop, take_profit=target, updated_at=at)
+        return copy.deepcopy(trade)
+
     def close_trade(self, symbol, exit_price, closed_at=None, reason="manual"):
         symbol = _symbol(symbol)
         if symbol not in self._open_trades:
@@ -256,6 +282,8 @@ class PaperTradingLedger:
         closed_at = _timestamp(closed_at)
         if closed_at < trade["opened_at"]:
             raise ValueError("closed_at cannot be earlier than opened_at")
+        if trade["signal_id"] is not None and closed_at < self._signals[trade["signal_id"]]["updated_at"]:
+            raise ValueError("closed_at cannot precede the previous signal update")
         exit_price = _number(exit_price, "exit_price")
         closed = {
             **trade,
@@ -369,11 +397,13 @@ class PaperTradingLedger:
             if signal["status"] == "open":
                 if (trade is None or trade["symbol"] != signal["symbol"] or trade["side"] != signal["side"]
                         or trade["entry_price"] != signal["entry_price"] or trade["quantity"] != signal["quantity"]
+                        or trade["stop_loss"] != signal["stop_loss"] or trade["take_profit"] != signal["take_profit"]
                         or trade["opened_at"] != signal["opened_at"]):
                     raise ValueError("open signal does not match its open trade")
             elif signal["status"] == "closed" or (signal["status"] == "expired" and signal["quantity"] is not None):
                 if (closed is None or closed["symbol"] != signal["symbol"] or closed["side"] != signal["side"]
                         or closed["entry_price"] != signal["entry_price"] or closed["quantity"] != signal["quantity"]
+                        or closed["stop_loss"] != signal["stop_loss"] or closed["take_profit"] != signal["take_profit"]
                         or closed["opened_at"] != signal["opened_at"] or closed["closed_at"] != signal["closed_at"]):
                     raise ValueError("closed signal does not match its closed trade")
             elif trade is not None or closed is not None:
