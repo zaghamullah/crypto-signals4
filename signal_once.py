@@ -59,6 +59,7 @@ _DERIV_BLOCKED = False
 
 import config_manager            # noqa: E402  (needs HERE and DATA_DIR)
 import signal_quality as SQ      # noqa: E402
+from trading_operations import RiskEngine  # noqa: E402
 
 CFG, CFG_STATUS = config_manager.load(os.path.join(HERE, "config.json"), DATA_DIR)
 _se, _rm, _ex, _tr = CFG["signal_engine"], CFG["risk_management"], CFG["exit_management"], CFG["trading"]
@@ -67,6 +68,9 @@ ENGINE = _se["engine"]                                  # legacy | shadow | v2
 PRE_SCORE, GOOD_SCORE, GREAT_SCORE = _se["pre_score"], _se["good_score"], _se["great_score"]
 MIN_CONFIRM_LAYERS, REQUIRE_DAILY, BTC_FILTER = _se["min_confirm_layers"], _se["require_daily_trend"], _se["btc_filter"]
 MAX_OPEN, MAX_SAME_SIDE, MAX_SL_PCT, MAX_ALERTS = _rm["max_open"], _rm["max_same_side"], _rm["max_sl_pct"], _rm["max_alerts_per_run"]
+DAILY_LOSS_LIMIT_PCT = _rm["daily_loss_limit_pct"]
+WEEKLY_LOSS_LIMIT_PCT = _rm["weekly_loss_limit_pct"]
+PAPER_STARTING_BALANCE = _rm["paper_starting_balance"]
 CAUTION_WINDOW, CAUTION_MAX_WIN = _rm["cautious_mode"]["window"], _rm["cautious_mode"]["max_win_rate"]
 CAUTION_MIN_TRADES = _rm["cautious_mode"]["min_trades"] if _rm["cautious_mode"]["enabled"] else 10 ** 9
 EXIT_MODE, RR, MIN_RR = _ex["exit_mode"], _ex["rr"], _ex["min_rr"]
@@ -1055,7 +1059,8 @@ def local_now(tzname):
         return datetime.datetime.now(datetime.timezone.utc)
 
 
-def status_message(st, scanned, n_pre, n_sent, near, err_syms, skipped_vol, mode=None, blocked=0, quiet=False, skipped_rr=0):
+def status_message(st, scanned, n_pre, n_sent, near, err_syms, skipped_vol, mode=None, blocked=0, quiet=False,
+                   skipped_rr=0, loss_risk=None):
     near_txt = f"\n🔍 Closest miss: {near}" if near else ""
     rec = record_line(st["stats"])
     mac = st.get("macro") or {}
@@ -1072,6 +1077,7 @@ def status_message(st, scanned, n_pre, n_sent, near, err_syms, skipped_vol, mode
             + (f"\n🌐 {' · '.join(mk)}" if mk else "")
             + (f"\n🛡 Cautious mode ON: only GREAT signals (last {mode['n']} trades: {mode['wins']} won)" if mode and mode["cautious"] else "")
             + ("\n🌙 Quiet hours: new signals paused" if quiet else "")
+            + (f"\n🛑 Loss gate: {', '.join(loss_risk['reasons'])}" if loss_risk and loss_risk["blocked"] else "")
             + (f"\n⛔ Portfolio limit held back {blocked} signal(s) (open {len(st['open'])}/{MAX_OPEN})" if blocked else "")
             + (f"\n🧭 No clean SMC level or reward too small: {skipped_rr} setup(s) skipped" if skipped_rr else "")
             + (f"\n🌪 Skipped as too volatile (stop wider than {MAX_SL_PCT:g}%): {skipped_vol}" if skipped_vol else "")
@@ -1082,13 +1088,14 @@ def status_message(st, scanned, n_pre, n_sent, near, err_syms, skipped_vol, mode
             + (f"\n\n{rec}" if rec else ""))
 
 
-def write_dashboard(st, coins, rated, macro, mode=None, blocked=0, health=None):
+def write_dashboard(st, coins, rated, macro, mode=None, blocked=0, health=None, loss_risk=None):
     """Small JSON snapshot for the web dashboard (never allowed to break the bot)."""
     try:
         out = {"t": int(time.time()), "interval": INTERVAL, "macro": macro or {},
                "limits": {"pre": PRE_SCORE, "good": GOOD_SCORE, "great": GREAT_SCORE}, "caps": CAPS,
                "mode": mode, "blocked": blocked, "health": health, "engine": ENGINE,
                "trading": {"signals_enabled": SIGNALS_ENABLED, "trading_enabled": False, "mode": "paper"},
+               "risk_gate": loss_risk,
                "config": {"ok": CFG_STATUS["ok"], "source": CFG_STATUS["source"], "profile": CFG_STATUS["profile"], "hash": CFG_STATUS["hash"],
                           "errors": CFG_STATUS["errors"][:8], "warnings": CFG_STATUS["warnings"][:8],
                           "history": CFG_STATUS.get("history", []), "effective": CFG},
@@ -1128,6 +1135,35 @@ def guard_mode(st):
     return {"cautious": len(h) >= CAUTION_MIN_TRADES and wins / len(h) <= CAUTION_MAX_WIN, "wins": wins, "n": len(h)}
 
 
+def loss_gate(st):
+    """UTC daily/weekly paper-loss gate. Existing positions remain monitored and closed normally."""
+    now = datetime.datetime.now(datetime.timezone.utc)
+    day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    week_start = day_start - datetime.timedelta(days=day_start.weekday())
+    day_loss = week_loss = 0.0
+    starting = max(PAPER_STARTING_BALANCE, 1.0)
+
+    for trade in st.get("history", []):
+        if trade.get("closed") is None:
+            continue
+        closed = datetime.datetime.fromtimestamp(trade["closed"], datetime.timezone.utc)
+        pnl = float(trade.get("pnl", 0.0)) * starting / 100.0
+        if closed >= day_start:
+            day_loss += pnl
+        if closed >= week_start:
+            week_loss += pnl
+
+    reasons = []
+    if day_loss <= -starting * DAILY_LOSS_LIMIT_PCT / 100:
+        reasons.append("daily loss limit")
+    if week_loss <= -starting * WEEKLY_LOSS_LIMIT_PCT / 100:
+        reasons.append("weekly loss limit")
+
+    return {"blocked": bool(reasons), "reasons": reasons,
+            "daily_pnl_pct": day_loss / starting * 100,
+            "weekly_pnl_pct": week_loss / starting * 100}
+
+
 def main():
     global STATE_REF
     st = load_state()
@@ -1141,6 +1177,7 @@ def main():
         st["macro"] = mac
     macro = st.get("macro")
     mode = guard_mode(st)
+    loss_risk = loss_gate(st)
     blocked = 0
 
     symbols = get_top_symbols()
@@ -1230,7 +1267,7 @@ def main():
                                 f"{mtf['passed']}/{mtf['avail']} layers)")
     final.sort(key=lambda x: (-abs(x["fin"]["total"]), -x["mtf"]["passed"]))
     quiet = in_quiet()
-    if quiet or not SIGNALS_ENABLED:
+    if quiet or not SIGNALS_ENABLED or loss_risk["blocked"]:
         final = []                                    # quiet hours or signals switched off: no new signals
     open_n = len(st["open"])
     side_n = {"BUY": 0, "SELL": 0}
@@ -1288,7 +1325,8 @@ def main():
     due = sa["enabled"] and time.time() - st.get("last_status", 0) >= sa["interval_minutes"] * 60
     if force or due:
         deliver("status", status_message(st, len(symbols), len(cands), len(blocks),
-                                         near[1] if near else None, err_syms, skipped_vol, mode, blocked, quiet, skipped_rr), force=force)
+                                         near[1] if near else None, err_syms, skipped_vol, mode, blocked, quiet,
+                                         skipped_rr, loss_risk), force=force)
         if not force:                                             # a forced status does not reset the timer
             st["last_status"] = time.time()
             st["runs"] = st["sent_hour"] = st["closed_hour"] = 0
@@ -1303,7 +1341,8 @@ def main():
             deliver("daily_summary", daily_summary(st))
             st["daily"] = today
     write_dashboard(st, coins, rated, macro, mode, blocked,
-                    {"coins": len(symbols), "setups": len(cands), "errors": err_syms[:5], "quiet": quiet})
+                    {"coins": len(symbols), "setups": len(cands), "errors": err_syms[:5], "quiet": quiet},
+                    loss_risk)
     with open(STATE_FILE, "w") as f:
         json.dump(st, f, indent=1, sort_keys=True)
     if errors > len(symbols) // 2:

@@ -67,6 +67,25 @@
       "window": 10,
       "min_trades": 8,
       "max_win_rate": 0.2
+    },
+    "daily_loss_limit_pct": 2.0,
+    "weekly_loss_limit_pct": 5.0,
+    "max_drawdown_pct": 10.0,
+    "consecutive_loss_limit": 3,
+    "cooldown_minutes": 60,
+    "correlated_exposure_pct": 30.0,
+    "fixed_risk_pct": 1.0,
+    "position_max_exposure_pct": 10.0,
+    "paper_starting_balance": 10000.0,
+    "partial_exits": {
+      "enabled": true,
+      "tp1_fraction": 0.33,
+      "tp2_fraction": 0.33,
+      "tp3_fraction": 0.34
+    },
+    "trailing_stop": {
+      "enabled": false,
+      "atr_multiplier": 1.5
     }
   },
   "signal_engine": {

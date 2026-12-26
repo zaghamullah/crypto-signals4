@@ -1,0 +1,28 @@
+name: Paper ledger reconciliation
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 * * * *"
+
+permissions:
+  contents: read
+
+jobs:
+  reconcile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Reconcile standalone ledger
+        env:
+          PAPER_LEDGER: paper-ledger.json
+        run: |
+          if [ -f "$PAPER_LEDGER" ]; then
+            python paper_actions.py reconcile --file "$PAPER_LEDGER"
+          else
+            echo "No paper ledger present; reconciliation has no state to check."
+          fi

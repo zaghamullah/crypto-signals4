@@ -124,6 +124,20 @@ class PaperTradingLedgerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "previous signal update"):
             ledger.adjust_levels("BTCUSDT", take_profit=125, at="2026-03-01T00:01:00Z")
 
+    def test_partial_close_and_manual_close_record_fees_and_net_pnl(self):
+        ledger = PaperTradingLedger(1000)
+        ledger.open_trade("BTCUSDT", "BUY", 100, 3, 90, 120, "2026-03-01T00:00:00Z", entry_fee=3)
+        partial = ledger.partial_close("BTCUSDT", 1, 110, "2026-03-01T00:10:00Z",
+                                       reason="TP1", exit_fee=1, price_source="actual")
+        self.assertEqual(partial["gross_pnl"], 10)
+        self.assertEqual(partial["pnl"], 8)
+        closed = ledger.close_trade("BTCUSDT", 120, "2026-03-01T00:20:00Z",
+                                    reason="TP3", exit_fee=2, price_source="actual")
+        self.assertEqual(closed["pnl"], 36)
+        loaded = PaperTradingLedger.from_dict(ledger.to_dict())
+        self.assertEqual(loaded.realized_pnl, 44)
+        self.assertEqual(loaded.closed_trades[0]["result"], "partial")
+
     def test_invalid_level_adjustment_leaves_position_unchanged(self):
         ledger = PaperTradingLedger()
         ledger.open_trade("BTCUSDT", "BUY", 100, 1, 90, 120, "2026-03-01T00:00:00Z")

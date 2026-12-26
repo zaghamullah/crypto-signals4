@@ -8,11 +8,11 @@ Exchange trading is not implemented; `trading_enabled` is always forced off.
 | Layer | Files |
 |---|---|
 | Configuration | `config.json` (your settings, may be sparse), `config.full.json` (every setting with its default), `config.schema.json` (ranges and descriptions), `config_manager.py` (validation, profiles, last-good fallback, versioning) |
-| Signal engines | `signal_once.py` (legacy engine, alerts, trade tracking), `signal_quality.py` (Signal Quality Engine V2, run in `shadow` mode first), `paper_trading.py` (broker-free signal lifecycle, P&L ledger, 2% daily / 5% weekly paper loss gates, level adjustments, JSON persistence and sequenced audit log) |
+| Signal engines | `signal_once.py` (legacy engine, alerts, trade tracking), `signal_quality.py` (Signal Quality Engine V2, run in `shadow` mode first), `paper_trading.py` (broker-free signal lifecycle, P&L ledger, loss gates, partial/fee/level operations), `trading_operations.py` (sizing, risk, approvals, reconciliation, exports and disabled-by-default broker boundary) |
 | Studies | `backtest.py` (1h crypto, next-candle-open fills, fee/slippage assumptions, older/newer holdout, drawdown and bootstrap sensitivity), `history.py` (37 markets, daily, older vs newer, fair control) |
 | Website | `index.html` (dashboard), `live.html` (scanner), `config.html` (Config Center), `help.html` |
 | Automation | `.github/workflows/signals.yml` (every 5 minutes), `backtest.yml`, `history.yml`, `tests.yml` |
-| Tests | `tests/test_system.py`, `tests/test_paper_trading.py`, `tests/test_backtest.py`; run with `python -m unittest discover -s tests -v` |
+| Tests | `tests/test_system.py`, `tests/test_paper_trading.py`, `tests/test_backtest.py`, `tests/test_trading_operations.py`; run with `python -m unittest discover -s tests -v` |
 
 ## Setup
 1. Repository secrets: `TELEGRAM_TOKEN`, `TELEGRAM_CHAT_ID`. Optional: `TELEGRAM_STATUS_TOKEN`, `TELEGRAM_STATUS_CHAT_ID`,

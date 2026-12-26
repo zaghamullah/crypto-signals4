@@ -97,6 +97,7 @@ function render(){
   if(D.blocked)ch.push(`Portfolio limit held back ${D.blocked}`);
   if(D.engine&&D.engine!="legacy")ch.push(`Engine: ${D.engine}`);
   if(D.trading&&!D.trading.signals_enabled)ch.push("Signals switched off");
+  if(D.risk_gate&&D.risk_gate.blocked)ch.push(`Loss gate: ${D.risk_gate.reasons.join(", ")}`);
   if(D.config&&!D.config.ok)ch.push(`Config: ${D.config.errors.length} problem(s), see Config page`);
   ch.push("Paper signals only");
   if(m.fng!=null)ch.push(`Fear &amp; Greed ${m.fng} (${fng(m.fng)})`);

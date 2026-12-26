@@ -130,6 +130,12 @@ class QualityTests(unittest.TestCase):
 
 
 class EngineTests(unittest.TestCase):
+    def test_loss_gate_blocks_after_daily_limit_and_allows_without_losses(self):
+        st = {"history": [{"closed": __import__("time").time() - 3600, "pnl": -3.0}]}
+        self.assertTrue(S.loss_gate(st)["blocked"])
+        self.assertIn("daily loss limit", S.loss_gate(st)["reasons"])
+        self.assertFalse(S.loss_gate({"history": []})["blocked"])
+
     def test_analysis_runs_on_many_random_series(self):
         for seed in range(40):
             r = S.analyze_full(candles(seed, drift=(seed % 5 - 2) * 0.001))

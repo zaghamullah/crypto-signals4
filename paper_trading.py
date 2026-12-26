@@ -1,4 +1,4 @@
-"""Broker-free paper-trading ledger with JSON persistence and gross P&L (no fees)."""
+"""Broker-free paper-trading ledger with JSON persistence, fees and net P&L."""
 import copy
 from datetime import datetime, timedelta, timezone
 import json
@@ -7,7 +7,7 @@ import os
 import tempfile
 
 
-_VERSION = 3
+_VERSION = 4
 
 
 def _number(value, name, allow_zero=False, allow_negative=False):
@@ -211,16 +211,18 @@ class PaperTradingLedger:
             "details": copy.deepcopy(details or {}),
         })
 
-    def open_trade(self, symbol, side, entry_price, quantity, stop_loss, take_profit, opened_at=None):
-        return self._open_trade(symbol, side, entry_price, quantity, stop_loss, take_profit, opened_at)
+    def open_trade(self, symbol, side, entry_price, quantity, stop_loss, take_profit, opened_at=None, entry_fee=0.0):
+        return self._open_trade(symbol, side, entry_price, quantity, stop_loss, take_profit,
+                                opened_at, entry_fee=entry_fee)
 
     def _open_trade(self, symbol, side, entry_price, quantity, stop_loss, take_profit,
-                    opened_at=None, signal_id=None, check_risk=True):
+                    opened_at=None, signal_id=None, check_risk=True, entry_fee=0.0):
         symbol, side, entry, stop, target = self._validate_setup(symbol, side, entry_price, stop_loss, take_profit)
         if symbol in self._open_trades:
             raise ValueError(f"{symbol} already has an open trade")
         qty = _number(quantity, "quantity")
         opened_at = _timestamp(opened_at)
+        entry_fee = _number(entry_fee, "entry_fee", allow_zero=True)
         if check_risk:
             self._ensure_new_trade_allowed(symbol, signal_id)
         trade = {
@@ -233,6 +235,7 @@ class PaperTradingLedger:
             "opened_at": opened_at,
             "mark_price": entry,
             "signal_id": signal_id,
+            "entry_fee": entry_fee,
         }
         self._open_trades[symbol] = trade
         self._append_audit("trade_opened", opened_at, symbol, signal_id, {
@@ -240,13 +243,33 @@ class PaperTradingLedger:
         })
         return copy.deepcopy(trade)
 
-    def record_signal(self, signal_id, symbol, side, entry_price, stop_loss, take_profit, recorded_at=None):
+    def record_signal(self, signal_id, symbol, side, entry_price, stop_loss, take_profit, recorded_at=None,
+                      parent_signal_id=None, relation="standalone"):
         signal_id = _signal_id(signal_id)
         if signal_id in self._signals:
             raise ValueError(f"signal {signal_id} already exists")
+        if relation not in ("standalone", "reentry", "child", "duplicate"):
+            raise ValueError("relation must be standalone, reentry, child or duplicate")
+        if parent_signal_id is not None:
+            parent_signal_id = _signal_id(parent_signal_id)
+            if parent_signal_id not in self._signals:
+                raise KeyError(f"unknown parent signal {parent_signal_id}")
+            if relation == "standalone":
+                raise ValueError("parent_signal_id requires a re-entry relation")
         symbol, side, entry, stop, target = self._validate_setup(
             symbol, side, entry_price, stop_loss, take_profit,
         )
+        duplicate = any(
+            s["status"] in ("pending", "open")
+            and s["symbol"] == symbol
+            and s["side"] == side
+            and s["entry_price"] == entry
+            and s["stop_loss"] == stop
+            and s["take_profit"] == target
+            for s in self._signals.values()
+        )
+        if duplicate and relation == "standalone":
+            relation = "duplicate"
         recorded_at = _timestamp(recorded_at)
         signal = {
             "signal_id": signal_id,
@@ -262,10 +285,13 @@ class PaperTradingLedger:
             "opened_at": None,
             "closed_at": None,
             "reason": None,
+            "parent_signal_id": parent_signal_id,
+            "relation": relation,
         }
         self._signals[signal_id] = signal
         self._append_audit("signal_recorded", recorded_at, symbol, signal_id, {
             "side": side, "entry_price": entry, "stop_loss": stop, "take_profit": target,
+            "parent_signal_id": parent_signal_id, "relation": relation,
         })
         return copy.deepcopy(signal)
 
@@ -320,6 +346,30 @@ class PaperTradingLedger:
     def expire_signal(self, signal_id, at=None, reason="expired"):
         return self._finish_pending_signal(signal_id, "expired", at, reason)
 
+    def reconcile(self, now=None, stale_after_seconds=86400):
+        """Detect stale open trades and duplicate pending signals; no live state is changed."""
+        now = _timestamp(now)
+        now_dt = self._datetime(now)
+        stale_after = _number(stale_after_seconds, "stale_after_seconds", allow_zero=True)
+        issues = []
+        for symbol, trade in self._open_trades.items():
+            opened = self._datetime(trade["opened_at"])
+            if (now_dt - opened).total_seconds() > stale_after:
+                issues.append({"kind": "stale_open_trade", "symbol": symbol,
+                               "signal_id": trade["signal_id"], "opened_at": trade["opened_at"]})
+        seen = set()
+        for signal_id, signal in self._signals.items():
+            key = (signal["symbol"], signal["side"], round(signal["entry_price"], 8),
+                   round(signal["stop_loss"], 8), round(signal["take_profit"], 8))
+            if signal["status"] == "pending":
+                if key in seen:
+                    issues.append({"kind": "duplicate_pending_signal", "symbol": signal["symbol"],
+                                   "signal_id": signal_id})
+                seen.add(key)
+        self._append_audit("reconciliation", now, None, None, {"issues": issues})
+        return {"as_of": now, "issues": issues, "stale_count": sum(i["kind"] == "stale_open_trade" for i in issues),
+                "duplicate_count": sum(i["kind"] == "duplicate_pending_signal" for i in issues)}
+
     def mark_price(self, symbol, price, at=None):
         symbol = _symbol(symbol)
         if symbol not in self._open_trades:
@@ -331,7 +381,7 @@ class PaperTradingLedger:
         })
         return copy.deepcopy(self._open_trades[symbol])
 
-    def adjust_levels(self, symbol, stop_loss=None, take_profit=None, at=None):
+    def adjust_levels(self, symbol, stop_loss=None, take_profit=None, at=None, reason="manual"):
         symbol = _symbol(symbol)
         if symbol not in self._open_trades:
             raise KeyError(f"no open trade for {symbol}")
@@ -346,42 +396,140 @@ class PaperTradingLedger:
             raise ValueError("adjustment time cannot be earlier than opened_at")
         if trade["signal_id"] is not None and at < self._signals[trade["signal_id"]]["updated_at"]:
             raise ValueError("adjustment time cannot precede the previous signal update")
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("reason must be a non-empty string")
 
         before = {"stop_loss": trade["stop_loss"], "take_profit": trade["take_profit"]}
         trade.update(stop_loss=stop, take_profit=target)
         self._append_audit("levels_adjusted", at, symbol, trade["signal_id"], {
             "before": before, "after": {"stop_loss": stop, "take_profit": target},
+            "reason": reason.strip(),
         })
         if trade["signal_id"] is not None:
             signal = self._signals[trade["signal_id"]]
             signal.update(stop_loss=stop, take_profit=target, updated_at=at)
         return copy.deepcopy(trade)
 
-    def close_trade(self, symbol, exit_price, closed_at=None, reason="manual"):
+    def move_to_breakeven(self, symbol, at=None, reason="breakeven"):
+        symbol = _symbol(symbol)
+        if symbol not in self._open_trades:
+            raise KeyError(f"no open trade for {symbol}")
+        trade = self._open_trades[symbol]
+        stop = trade["entry_price"]
+        if trade["side"] == "BUY" and stop <= trade["stop_loss"]:
+            return copy.deepcopy(trade)
+        if trade["side"] == "SELL" and stop >= trade["stop_loss"]:
+            return copy.deepcopy(trade)
+        return self.adjust_levels(symbol, stop_loss=stop, at=at, reason=reason)
+
+    def apply_trailing_stop(self, symbol, mark_price, atr=None, atr_multiplier=1.5, at=None, reason="trailing"):
+        symbol = _symbol(symbol)
+        if symbol not in self._open_trades:
+            raise KeyError(f"no open trade for {symbol}")
+        trade = self._open_trades[symbol]
+        mark = _number(mark_price, "mark_price")
+        if atr is not None:
+            atr = _number(atr, "atr")
+            atr_multiplier = _number(atr_multiplier, "atr_multiplier")
+            candidate = mark - atr * atr_multiplier if trade["side"] == "BUY" else mark + atr * atr_multiplier
+        else:
+            candidate = mark
+        if trade["side"] == "BUY":
+            if candidate <= trade["stop_loss"]:
+                return copy.deepcopy(trade)
+        elif candidate >= trade["stop_loss"]:
+            return copy.deepcopy(trade)
+        return self.adjust_levels(symbol, stop_loss=candidate, at=at, reason=reason)
+
+    def partial_close(self, symbol, quantity, exit_price, closed_at=None, reason="tp1",
+                      exit_fee=0.0, price_source="actual"):
+        symbol = _symbol(symbol)
+        if symbol not in self._open_trades:
+            raise KeyError(f"no open trade for {symbol}")
+        trade = self._open_trades[symbol]
+        quantity = _number(quantity, "quantity")
+        if quantity >= trade["quantity"]:
+            raise ValueError("partial close quantity must be less than remaining quantity")
+        closed_at = _timestamp(closed_at)
+        if closed_at < trade["opened_at"]:
+            raise ValueError("partial close time cannot be earlier than opened_at")
+        exit_price = _number(exit_price, "exit_price")
+        exit_fee = _number(exit_fee, "exit_fee", allow_zero=True)
+        if price_source not in ("actual", "estimated"):
+            raise ValueError("price_source must be actual or estimated")
+
+        gross_pnl = _pnl(trade["side"], trade["entry_price"], exit_price, quantity)
+        allocated_entry_fee = trade["entry_fee"] * quantity / trade["quantity"]
+        net_pnl = gross_pnl - allocated_entry_fee - exit_fee
+        partial = {
+            "symbol": symbol,
+            "side": trade["side"],
+            "quantity": quantity,
+            "entry_price": trade["entry_price"],
+            "exit_price": exit_price,
+            "closed_at": closed_at,
+            "reason": reason,
+            "entry_fee": allocated_entry_fee,
+            "exit_fee": exit_fee,
+            "price_source": price_source,
+            "gross_pnl": gross_pnl,
+            "pnl": net_pnl,
+            "signal_id": trade["signal_id"],
+        }
+        trade["quantity"] -= quantity
+        trade["entry_fee"] *= trade["quantity"] / (trade["quantity"] + quantity)
+        self._closed_trades.append({**trade, **partial,
+                                    "result": "partial",
+                                    "mark_price": trade["mark_price"],
+                                    "stop_loss": trade["stop_loss"],
+                                    "take_profit": trade["take_profit"],
+                                    "opened_at": trade["opened_at"]})
+        self._append_audit("partial_closed", closed_at, symbol, trade["signal_id"], {
+            "quantity": quantity, "exit_price": exit_price, "gross_pnl": gross_pnl,
+            "net_pnl": net_pnl, "reason": reason,
+        })
+        if trade["signal_id"] is not None:
+            signal = self._signals[trade["signal_id"]]
+            signal["quantity"] = trade["quantity"]
+            signal["updated_at"] = closed_at
+        return copy.deepcopy(partial)
+
+    def close_trade(self, symbol, exit_price, closed_at=None, reason="manual",
+                    entry_fee=None, exit_fee=0.0, price_source="estimated"):
         symbol = _symbol(symbol)
         if symbol not in self._open_trades:
             raise KeyError(f"no open trade for {symbol}")
         if not isinstance(reason, str) or not reason.strip():
             raise ValueError("reason must be a non-empty string")
-
+        if price_source not in ("actual", "estimated"):
+            raise ValueError("price_source must be actual or estimated")
         trade = self._open_trades[symbol]
+        entry_fee = trade["entry_fee"] if entry_fee is None else _number(entry_fee, "entry_fee", allow_zero=True)
+        exit_fee = _number(exit_fee, "exit_fee", allow_zero=True)
         closed_at = _timestamp(closed_at)
         if closed_at < trade["opened_at"]:
             raise ValueError("closed_at cannot be earlier than opened_at")
         if trade["signal_id"] is not None and closed_at < self._signals[trade["signal_id"]]["updated_at"]:
             raise ValueError("closed_at cannot precede the previous signal update")
         exit_price = _number(exit_price, "exit_price")
+        gross_pnl = _pnl(trade["side"], trade["entry_price"], exit_price, trade["quantity"])
         closed = {
             **trade,
             "exit_price": exit_price,
             "closed_at": closed_at,
             "reason": reason.strip(),
-            "pnl": _pnl(trade["side"], trade["entry_price"], exit_price, trade["quantity"]),
+            "entry_fee": entry_fee,
+            "exit_fee": exit_fee,
+            "price_source": price_source,
+            "gross_pnl": gross_pnl,
+            "pnl": gross_pnl - entry_fee - exit_fee,
+            "result": "closed",
         }
         del self._open_trades[symbol]
         self._closed_trades.append(closed)
         self._append_audit("trade_closed", closed_at, symbol, trade["signal_id"], {
             "exit_price": exit_price, "pnl": closed["pnl"], "reason": closed["reason"],
+            "entry_fee": entry_fee, "exit_fee": exit_fee, "price_source": price_source,
         })
         if trade["signal_id"] is not None:
             signal = self._signals[trade["signal_id"]]
@@ -447,6 +595,15 @@ class PaperTradingLedger:
             elif status in ("pending", "open") and reason is not None:
                 raise ValueError("non-terminal signal cannot have a terminal reason")
 
+            parent_signal_id = signal.get("parent_signal_id")
+            relation = signal.get("relation", "standalone")
+            if parent_signal_id is not None:
+                parent_signal_id = _signal_id(parent_signal_id)
+            if relation not in ("standalone", "reentry", "child", "duplicate"):
+                raise ValueError("invalid signal relation")
+            if parent_signal_id is not None and relation == "standalone":
+                raise ValueError("parent signal requires a re-entry relation")
+
             validated[signal_id] = {
                 "signal_id": signal_id,
                 "symbol": symbol,
@@ -461,6 +618,8 @@ class PaperTradingLedger:
                 "opened_at": opened_at,
                 "closed_at": closed_at,
                 "reason": reason.strip() if isinstance(reason, str) else reason,
+                "parent_signal_id": parent_signal_id,
+                "relation": relation,
             }
         return validated
 
@@ -479,6 +638,9 @@ class PaperTradingLedger:
         if len(closed_by_id) != sum(t["signal_id"] is not None for t in ledger._closed_trades):
             raise ValueError("multiple closed trades linked to one signal")
         for signal_id, signal in ledger._signals.items():
+            parent_id = signal["parent_signal_id"]
+            if parent_id is not None and parent_id not in ledger._signals:
+                raise ValueError("signal references an unknown parent")
             trade = open_by_id.get(signal_id)
             closed = closed_by_id.get(signal_id)
             if signal["status"] == "open":
@@ -553,6 +715,9 @@ class PaperTradingLedger:
             ledger._open_trades[symbol]["signal_id"] = (
                 _signal_id(trade["signal_id"]) if trade.get("signal_id") is not None else None
             )
+            ledger._open_trades[symbol]["entry_fee"] = _number(
+                trade.get("entry_fee", 0), "entry_fee", allow_zero=True,
+            )
 
         for trade in closed_trades:
             if not isinstance(trade, dict):
@@ -579,7 +744,10 @@ class PaperTradingLedger:
                 raise ValueError("closed trade reason must be a non-empty string")
             pnl = _pnl(side, entry, exit_price, quantity)
             saved_pnl = _number(trade.get("pnl"), "pnl", allow_zero=True, allow_negative=True)
-            if not math.isclose(pnl, saved_pnl, rel_tol=1e-12, abs_tol=1e-12):
+            entry_fee = _number(trade.get("entry_fee", 0), "entry_fee", allow_zero=True)
+            exit_fee = _number(trade.get("exit_fee", 0), "exit_fee", allow_zero=True)
+            expected_pnl = pnl - entry_fee - exit_fee
+            if not math.isclose(expected_pnl, saved_pnl, rel_tol=1e-12, abs_tol=1e-12):
                 raise ValueError("closed trade P&L does not match its prices and quantity")
             closed = {
                 "symbol": symbol,
@@ -593,8 +761,13 @@ class PaperTradingLedger:
                 "exit_price": exit_price,
                 "closed_at": closed_at,
                 "reason": reason.strip(),
-                "pnl": pnl,
+                "pnl": expected_pnl,
                 "signal_id": _signal_id(trade["signal_id"]) if trade.get("signal_id") is not None else None,
+                "entry_fee": entry_fee,
+                "exit_fee": exit_fee,
+                "price_source": trade.get("price_source", "estimated"),
+                "gross_pnl": _number(trade.get("gross_pnl", pnl), "gross_pnl", allow_zero=True, allow_negative=True),
+                "result": trade.get("result", "closed"),
             }
             ledger._closed_trades.append(closed)
 
