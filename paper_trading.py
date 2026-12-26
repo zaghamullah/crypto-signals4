@@ -1,13 +1,13 @@
 """Broker-free paper-trading ledger with JSON persistence and gross P&L (no fees)."""
 import copy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import math
 import os
 import tempfile
 
 
-_VERSION = 2
+_VERSION = 3
 
 
 def _number(value, name, allow_zero=False, allow_negative=False):
@@ -56,14 +56,24 @@ def _pnl(side, entry, exit_price, quantity):
     return direction * (exit_price - entry) * quantity
 
 
+class RiskLimitExceededError(RuntimeError):
+    """Raised when a configured daily or weekly loss gate blocks a new paper trade."""
+
+    def __init__(self, reasons):
+        self.reasons = tuple(reasons)
+        super().__init__("new paper trade blocked: " + ", ".join(self.reasons))
+
+
 class PaperTradingLedger:
     """Track hypothetical trades and pending/open/terminal signals; never submits orders.
 
     Every accepted state change adds a sequenced event to the exposed audit log.
     """
 
-    def __init__(self, starting_balance=10000.0):
+    def __init__(self, starting_balance=10000.0, daily_loss_limit_pct=2.0, weekly_loss_limit_pct=5.0):
         self.starting_balance = _number(starting_balance, "starting_balance", allow_zero=True)
+        self.daily_loss_limit_pct = _number(daily_loss_limit_pct, "daily_loss_limit_pct")
+        self.weekly_loss_limit_pct = _number(weekly_loss_limit_pct, "weekly_loss_limit_pct")
         self._open_trades = {}
         self._closed_trades = []
         self._signals = {}
@@ -104,6 +114,79 @@ class PaperTradingLedger:
     def equity(self):
         return self.balance + self.unrealized_pnl
 
+    @property
+    def risk_limits(self):
+        return {
+            "daily_loss_limit_pct": self.daily_loss_limit_pct,
+            "weekly_loss_limit_pct": self.weekly_loss_limit_pct,
+        }
+
+    @staticmethod
+    def _datetime(value):
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+    def _price_at(self, trade, boundary):
+        candidates = [
+            (event["at"], event["details"]["price"])
+            for event in self._audit_log
+            if event["event"] == "price_marked"
+            and event["symbol"] == trade["symbol"]
+            and event["signal_id"] == trade["signal_id"]
+            and trade["opened_at"] <= event["at"] <= boundary
+        ]
+        return max(candidates, default=(None, trade["entry_price"]))[1]
+
+    def _period_pnl(self, start, end):
+        pnl = 0.0
+        for trade in self._closed_trades:
+            if start <= trade["closed_at"] <= end:
+                baseline = (trade["entry_price"] if trade["opened_at"] >= start
+                            else self._price_at(trade, start))
+                pnl += _pnl(trade["side"], baseline, trade["exit_price"], trade["quantity"])
+        for trade in self._open_trades.values():
+            if trade["opened_at"] <= end:
+                baseline = (trade["entry_price"] if trade["opened_at"] >= start
+                            else self._price_at(trade, start))
+                pnl += _pnl(trade["side"], baseline, trade["mark_price"], trade["quantity"])
+        return pnl
+
+    def risk_status(self, at=None):
+        """Report period losses using UTC boundaries and current marks for open paper positions."""
+        at = _timestamp(at)
+        now = self._datetime(at)
+        day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        week_start = day_start - timedelta(days=day_start.weekday())
+        day_pnl = self._period_pnl(_timestamp(day_start.isoformat()), at)
+        week_pnl = self._period_pnl(_timestamp(week_start.isoformat()), at)
+        daily_limit = self.starting_balance * self.daily_loss_limit_pct / 100
+        weekly_limit = self.starting_balance * self.weekly_loss_limit_pct / 100
+        reasons = []
+        if day_pnl < 0 and day_pnl <= -daily_limit:
+            reasons.append("daily loss limit")
+        if week_pnl < 0 and week_pnl <= -weekly_limit:
+            reasons.append("weekly loss limit")
+        return {
+            "as_of": at,
+            "day_start": _timestamp(day_start.isoformat()),
+            "week_start": _timestamp(week_start.isoformat()),
+            "daily_pnl": day_pnl,
+            "weekly_pnl": week_pnl,
+            "daily_limit": daily_limit,
+            "weekly_limit": weekly_limit,
+            "blocked": bool(reasons),
+            "reasons": reasons,
+        }
+
+    def _ensure_new_trade_allowed(self, symbol, signal_id=None):
+        risk = self.risk_status()
+        if risk["blocked"]:
+            self._append_audit("trade_open_blocked", risk["as_of"], symbol, signal_id, {
+                "reasons": risk["reasons"],
+                "daily_pnl": risk["daily_pnl"],
+                "weekly_pnl": risk["weekly_pnl"],
+            })
+            raise RiskLimitExceededError(risk["reasons"])
+
     @staticmethod
     def _validate_setup(symbol, side, entry_price, stop_loss, take_profit):
         symbol = _symbol(symbol)
@@ -131,12 +214,15 @@ class PaperTradingLedger:
     def open_trade(self, symbol, side, entry_price, quantity, stop_loss, take_profit, opened_at=None):
         return self._open_trade(symbol, side, entry_price, quantity, stop_loss, take_profit, opened_at)
 
-    def _open_trade(self, symbol, side, entry_price, quantity, stop_loss, take_profit, opened_at=None, signal_id=None):
+    def _open_trade(self, symbol, side, entry_price, quantity, stop_loss, take_profit,
+                    opened_at=None, signal_id=None, check_risk=True):
         symbol, side, entry, stop, target = self._validate_setup(symbol, side, entry_price, stop_loss, take_profit)
         if symbol in self._open_trades:
             raise ValueError(f"{symbol} already has an open trade")
         qty = _number(quantity, "quantity")
         opened_at = _timestamp(opened_at)
+        if check_risk:
+            self._ensure_new_trade_allowed(symbol, signal_id)
         trade = {
             "symbol": symbol,
             "side": side,
@@ -310,6 +396,7 @@ class PaperTradingLedger:
         return {
             "version": _VERSION,
             "starting_balance": self.starting_balance,
+            "risk_limits": self.risk_limits,
             "open_trades": self.open_trades,
             "closed_trades": self.closed_trades,
             "signals": self.signals,
@@ -422,6 +509,8 @@ class PaperTradingLedger:
             name, details = event.get("event"), event.get("details")
             if not isinstance(name, str) or not name.strip() or not isinstance(details, dict):
                 raise ValueError("invalid audit event")
+            if name == "price_marked":
+                _number(details.get("price"), "audit price")
             signal_id = event.get("signal_id")
             symbol = event.get("symbol")
             validated.append({
@@ -436,10 +525,17 @@ class PaperTradingLedger:
 
     @classmethod
     def from_dict(cls, data):
-        if not isinstance(data, dict) or type(data.get("version")) is not int or data.get("version") not in (1, _VERSION):
+        if not isinstance(data, dict) or type(data.get("version")) is not int or data.get("version") not in (1, 2, _VERSION):
             raise ValueError("unsupported or invalid ledger version")
         version = data["version"]
-        ledger = cls(data.get("starting_balance"))
+        limits = data.get("risk_limits", {})
+        if not isinstance(limits, dict):
+            raise ValueError("invalid risk limits")
+        ledger = cls(
+            data.get("starting_balance"),
+            limits.get("daily_loss_limit_pct", 2.0),
+            limits.get("weekly_loss_limit_pct", 5.0),
+        )
         open_trades = data.get("open_trades")
         closed_trades = data.get("closed_trades")
         if not isinstance(open_trades, dict) or not isinstance(closed_trades, list):
@@ -448,9 +544,10 @@ class PaperTradingLedger:
         for symbol, trade in open_trades.items():
             if not isinstance(trade, dict) or trade.get("symbol") != symbol:
                 raise ValueError("invalid open trade record")
-            ledger.open_trade(
+            ledger._open_trade(
                 symbol, trade.get("side"), trade.get("entry_price"), trade.get("quantity"),
                 trade.get("stop_loss"), trade.get("take_profit"), trade.get("opened_at"),
+                check_risk=False,
             )
             ledger.mark_price(symbol, trade.get("mark_price"))
             ledger._open_trades[symbol]["signal_id"] = (

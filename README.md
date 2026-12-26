@@ -8,7 +8,7 @@ Exchange trading is not implemented; `trading_enabled` is always forced off.
 | Layer | Files |
 |---|---|
 | Configuration | `config.json` (your settings, may be sparse), `config.full.json` (every setting with its default), `config.schema.json` (ranges and descriptions), `config_manager.py` (validation, profiles, last-good fallback, versioning) |
-| Signal engines | `signal_once.py` (legacy engine, alerts, trade tracking), `signal_quality.py` (Signal Quality Engine V2, run in `shadow` mode first), `paper_trading.py` (broker-free signal lifecycle, P&L ledger, level adjustments, JSON persistence and sequenced audit log) |
+| Signal engines | `signal_once.py` (legacy engine, alerts, trade tracking), `signal_quality.py` (Signal Quality Engine V2, run in `shadow` mode first), `paper_trading.py` (broker-free signal lifecycle, P&L ledger, 2% daily / 5% weekly paper loss gates, level adjustments, JSON persistence and sequenced audit log) |
 | Studies | `backtest.py` (1h crypto, next-candle-open fills, fee/slippage assumptions, older/newer holdout, drawdown and bootstrap sensitivity), `history.py` (37 markets, daily, older vs newer, fair control) |
 | Website | `index.html` (dashboard), `live.html` (scanner), `config.html` (Config Center), `help.html` |
 | Automation | `.github/workflows/signals.yml` (every 5 minutes), `backtest.yml`, `history.yml`, `tests.yml` |
@@ -23,6 +23,7 @@ Exchange trading is not implemented; `trading_enabled` is always forced off.
 4. Optional exact 5-minute timing: a cron-job.org job that POSTs `{"ref":"main"}` to
    `https://api.github.com/repos/<owner>/<repo>/actions/workflows/signals.yml/dispatches` with a fine-grained token (Actions read and write).
 5. Backtest assumptions can be set when manually running **Backtest**: fee and estimated slippage are percentages per side. Results still exclude funding, variable spreads, market impact and partial fills; bootstrap resamples are sensitivity analysis, not a forecast.
+6. The standalone paper ledger's loss gates use UTC calendar-day and ISO-week windows against starting balance. They block ledger opens only; they are not yet wired into `signal_once.py` or workflow signal generation. Manual closes remain available and existing trades are not force-closed. Open-trade period P&L uses the last recorded mark at or before each boundary, falling back to entry price when no such mark exists.
 
 ## Rules of the project
 1. The legacy engine stays the default. V2 first runs in `shadow` mode and is compared trade by trade.

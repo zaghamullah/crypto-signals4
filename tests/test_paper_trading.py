@@ -2,14 +2,73 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-from paper_trading import PaperTradingLedger  # noqa: E402
+from paper_trading import PaperTradingLedger, RiskLimitExceededError  # noqa: E402
 
 
 class PaperTradingLedgerTests(unittest.TestCase):
+    def test_daily_and_weekly_caps_use_utc_periods(self):
+        daily = PaperTradingLedger(10000)
+        daily.open_trade("BTCUSDT", "BUY", 100, 100, 90, 120, "2026-03-10T12:00:00Z")
+        daily.close_trade("BTCUSDT", 98, "2026-03-10T12:05:00Z")
+        day_status = daily.risk_status("2026-03-10T12:10:00Z")
+        self.assertEqual(day_status["daily_pnl"], -200)
+        self.assertTrue(day_status["blocked"])
+        self.assertIn("daily loss limit", day_status["reasons"])
+
+        weekly = PaperTradingLedger(10000)
+        weekly.open_trade("ETHUSDT", "BUY", 100, 100, 90, 120, "2026-03-02T09:00:00Z")
+        weekly.close_trade("ETHUSDT", 94, "2026-03-02T09:05:00Z")
+        week_status = weekly.risk_status("2026-03-03T12:00:00Z")
+        self.assertEqual(week_status["daily_pnl"], 0)
+        self.assertEqual(week_status["weekly_pnl"], -600)
+        self.assertEqual(week_status["reasons"], ["weekly loss limit"])
+
+    def test_daily_unrealized_pnl_uses_last_mark_at_utc_day_boundary(self):
+        ledger = PaperTradingLedger(10000)
+        ledger.open_trade("BTCUSDT", "BUY", 100, 1, 90, 120, "2026-03-09T23:00:00Z")
+        ledger.mark_price("BTCUSDT", 110, "2026-03-09T23:59:00Z")
+        ledger.mark_price("BTCUSDT", 109, "2026-03-10T00:01:00Z")
+
+        status = ledger.risk_status("2026-03-10T00:02:00Z")
+        self.assertEqual(status["daily_pnl"], -1)
+        self.assertEqual(status["weekly_pnl"], 9)
+
+    def test_loss_gate_blocks_new_open_but_keeps_existing_trade(self):
+        ledger = PaperTradingLedger(10000)
+        ledger.open_trade("BTCUSDT", "BUY", 100, 100, 90, 120)
+        blocked = {
+            "as_of": "2026-03-10T12:10:00Z",
+            "daily_pnl": -200,
+            "weekly_pnl": -200,
+            "blocked": True,
+            "reasons": ["daily loss limit"],
+        }
+        with patch.object(ledger, "risk_status", return_value=blocked):
+            with self.assertRaisesRegex(RiskLimitExceededError, "daily loss limit"):
+                ledger.open_trade("ETHUSDT", "BUY", 100, 1, 90, 120)
+
+        self.assertEqual(set(ledger.open_trades), {"BTCUSDT"})
+        self.assertEqual(ledger.audit_log[-1]["event"], "trade_open_blocked")
+
+    def test_v2_state_migrates_without_losing_signal_audit_or_open_trade(self):
+        ledger = PaperTradingLedger(5000, daily_loss_limit_pct=1.5, weekly_loss_limit_pct=4)
+        ledger.record_signal("legacy-v2", "BTCUSDT", "BUY", 100, 90, 120, "2026-03-01T00:00:00Z")
+        ledger.open_signal("legacy-v2", 1, "2026-03-01T00:01:00Z")
+        legacy = ledger.to_dict()
+        legacy["version"] = 2
+        legacy.pop("risk_limits")
+
+        restored = PaperTradingLedger.from_dict(legacy)
+        self.assertEqual(restored.get_signal("legacy-v2")["status"], "open")
+        self.assertEqual(restored.open_trades["BTCUSDT"]["signal_id"], "legacy-v2")
+        self.assertEqual(restored.audit_log, legacy["audit_log"])
+        self.assertEqual(restored.risk_limits, {"daily_loss_limit_pct": 2, "weekly_loss_limit_pct": 5})
+
     def test_signal_moves_through_open_and_closed_lifecycle_with_audit_events(self):
         ledger = PaperTradingLedger(1000)
         ledger.record_signal("sig-1", "BTCUSDT", "BUY", 100, 90, 120, "2026-03-01T00:00:00Z")
