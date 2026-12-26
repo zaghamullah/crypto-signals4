@@ -10,6 +10,73 @@ from paper_trading import PaperTradingLedger  # noqa: E402
 
 
 class PaperTradingLedgerTests(unittest.TestCase):
+    def test_signal_moves_through_open_and_closed_lifecycle_with_audit_events(self):
+        ledger = PaperTradingLedger(1000)
+        ledger.record_signal("sig-1", "BTCUSDT", "BUY", 100, 90, 120, "2026-03-01T00:00:00Z")
+        self.assertEqual(ledger.get_signal("sig-1")["status"], "pending")
+        ledger.open_signal("sig-1", 2, "2026-03-01T00:05:00Z")
+        ledger.mark_price("BTCUSDT", 105, "2026-03-01T00:10:00Z")
+        ledger.close_trade("BTCUSDT", 110, "2026-03-01T01:00:00Z", "target")
+
+        self.assertEqual(ledger.get_signal("sig-1")["status"], "closed")
+        self.assertEqual(ledger.get_signal("sig-1")["reason"], "target")
+        self.assertEqual(
+            [entry["event"] for entry in ledger.audit_log],
+            ["signal_recorded", "trade_opened", "signal_opened", "price_marked", "trade_closed", "signal_closed"],
+        )
+        self.assertEqual([entry["sequence"] for entry in ledger.audit_log], list(range(1, 7)))
+
+    def test_pending_signal_can_be_cancelled_or_expired_once(self):
+        ledger = PaperTradingLedger()
+        ledger.record_signal("cancel-me", "BTCUSDT", "BUY", 100, 90, 120, "2026-03-01T00:00:00Z")
+        ledger.cancel_signal("cancel-me", "2026-03-01T00:01:00Z", "superseded")
+        ledger.record_signal("expire-me", "ETHUSDT", "SELL", 50, 60, 40, "2026-03-01T00:00:00Z")
+        ledger.expire_signal("expire-me", "2026-03-01T00:02:00Z")
+
+        self.assertEqual(ledger.get_signal("cancel-me")["status"], "cancelled")
+        self.assertEqual(ledger.get_signal("expire-me")["status"], "expired")
+        with self.assertRaisesRegex(ValueError, "not pending"):
+            ledger.open_signal("cancel-me", 1, "2026-03-01T00:03:00Z")
+
+    def test_expiring_an_open_signal_closes_its_position_and_persists(self):
+        ledger = PaperTradingLedger()
+        ledger.record_signal("sig-exp", "BTCUSDT", "BUY", 100, 90, 120, "2026-03-01T00:00:00Z")
+        ledger.open_signal("sig-exp", 1, "2026-03-01T00:01:00Z")
+        ledger.close_trade("BTCUSDT", 102, "2026-03-01T02:00:00Z", "expired")
+        loaded = PaperTradingLedger.from_dict(ledger.to_dict())
+
+        self.assertEqual(loaded.get_signal("sig-exp")["status"], "expired")
+        self.assertEqual(loaded.closed_trades[0]["signal_id"], "sig-exp")
+
+    def test_lifecycle_and_audit_log_survive_file_round_trip(self):
+        ledger = PaperTradingLedger()
+        ledger.record_signal("sig-1", "BTCUSDT", "BUY", 100, 90, 120, "2026-03-01T00:00:00Z")
+        ledger.open_signal("sig-1", 1, "2026-03-01T00:01:00Z")
+        audit = ledger.audit_log
+        audit.clear()
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "ledger.json")
+            ledger.save(path)
+            loaded = PaperTradingLedger.load(path)
+
+        self.assertEqual(loaded.signals, ledger.signals)
+        self.assertEqual(loaded.audit_log, ledger.audit_log)
+        self.assertEqual(loaded.audit_log[-1]["sequence"], 3)
+
+    def test_version_one_ledger_state_migrates(self):
+        ledger = PaperTradingLedger()
+        ledger.open_trade("BTCUSDT", "BUY", 100, 1, 90, 120, "2026-03-01T00:00:00Z")
+        legacy = ledger.to_dict()
+        legacy["version"] = 1
+        legacy.pop("signals")
+        legacy.pop("audit_log")
+        legacy["open_trades"]["BTCUSDT"].pop("signal_id")
+
+        loaded = PaperTradingLedger.from_dict(legacy)
+        self.assertEqual(loaded.open_trades["BTCUSDT"]["signal_id"], None)
+        self.assertEqual(loaded.audit_log, [])
+
     def test_long_trade_updates_realized_and_unrealized_pnl(self):
         ledger = PaperTradingLedger(1000)
         ledger.open_trade("btcusdt", "BUY", 100, 2, 90, 120, "2026-01-01T00:00:00Z")

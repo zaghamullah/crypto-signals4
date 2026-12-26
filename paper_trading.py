@@ -7,7 +7,7 @@ import os
 import tempfile
 
 
-_VERSION = 1
+_VERSION = 2
 
 
 def _number(value, name, allow_zero=False, allow_negative=False):
@@ -45,18 +45,29 @@ def _symbol(value):
     return value.strip().upper()
 
 
+def _signal_id(value):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("signal_id must be a non-empty string")
+    return value.strip()
+
+
 def _pnl(side, entry, exit_price, quantity):
     direction = 1 if side == "BUY" else -1
     return direction * (exit_price - entry) * quantity
 
 
 class PaperTradingLedger:
-    """Track hypothetical positions and P&L; this class never submits orders."""
+    """Track hypothetical trades and pending/open/terminal signals; never submits orders.
+
+    Every accepted state change adds a sequenced event to the exposed audit log.
+    """
 
     def __init__(self, starting_balance=10000.0):
         self.starting_balance = _number(starting_balance, "starting_balance", allow_zero=True)
         self._open_trades = {}
         self._closed_trades = []
+        self._signals = {}
+        self._audit_log = []
 
     @property
     def open_trades(self):
@@ -65,6 +76,14 @@ class PaperTradingLedger:
     @property
     def closed_trades(self):
         return copy.deepcopy(self._closed_trades)
+
+    @property
+    def signals(self):
+        return copy.deepcopy(self._signals)
+
+    @property
+    def audit_log(self):
+        return copy.deepcopy(self._audit_log)
 
     @property
     def realized_pnl(self):
@@ -85,22 +104,38 @@ class PaperTradingLedger:
     def equity(self):
         return self.balance + self.unrealized_pnl
 
-    def open_trade(self, symbol, side, entry_price, quantity, stop_loss, take_profit, opened_at=None):
+    @staticmethod
+    def _validate_setup(symbol, side, entry_price, stop_loss, take_profit):
         symbol = _symbol(symbol)
-        if symbol in self._open_trades:
-            raise ValueError(f"{symbol} already has an open trade")
         if side not in ("BUY", "SELL"):
             raise ValueError("side must be BUY or SELL")
-
         entry = _number(entry_price, "entry_price")
-        qty = _number(quantity, "quantity")
         stop = _number(stop_loss, "stop_loss")
         target = _number(take_profit, "take_profit")
         if side == "BUY" and not stop < entry < target:
             raise ValueError("BUY trades require stop_loss < entry_price < take_profit")
         if side == "SELL" and not target < entry < stop:
             raise ValueError("SELL trades require take_profit < entry_price < stop_loss")
+        return symbol, side, entry, stop, target
 
+    def _append_audit(self, event, at, symbol=None, signal_id=None, details=None):
+        self._audit_log.append({
+            "sequence": len(self._audit_log) + 1,
+            "event": event,
+            "at": _timestamp(at),
+            "symbol": symbol,
+            "signal_id": signal_id,
+            "details": copy.deepcopy(details or {}),
+        })
+
+    def open_trade(self, symbol, side, entry_price, quantity, stop_loss, take_profit, opened_at=None):
+        return self._open_trade(symbol, side, entry_price, quantity, stop_loss, take_profit, opened_at)
+
+    def _open_trade(self, symbol, side, entry_price, quantity, stop_loss, take_profit, opened_at=None, signal_id=None):
+        symbol, side, entry, stop, target = self._validate_setup(symbol, side, entry_price, stop_loss, take_profit)
+        if symbol in self._open_trades:
+            raise ValueError(f"{symbol} already has an open trade")
+        qty = _number(quantity, "quantity")
         opened_at = _timestamp(opened_at)
         trade = {
             "symbol": symbol,
@@ -111,15 +146,103 @@ class PaperTradingLedger:
             "take_profit": target,
             "opened_at": opened_at,
             "mark_price": entry,
+            "signal_id": signal_id,
         }
         self._open_trades[symbol] = trade
+        self._append_audit("trade_opened", opened_at, symbol, signal_id, {
+            "side": side, "entry_price": entry, "quantity": qty, "stop_loss": stop, "take_profit": target,
+        })
         return copy.deepcopy(trade)
 
-    def mark_price(self, symbol, price):
+    def record_signal(self, signal_id, symbol, side, entry_price, stop_loss, take_profit, recorded_at=None):
+        signal_id = _signal_id(signal_id)
+        if signal_id in self._signals:
+            raise ValueError(f"signal {signal_id} already exists")
+        symbol, side, entry, stop, target = self._validate_setup(
+            symbol, side, entry_price, stop_loss, take_profit,
+        )
+        recorded_at = _timestamp(recorded_at)
+        signal = {
+            "signal_id": signal_id,
+            "symbol": symbol,
+            "side": side,
+            "entry_price": entry,
+            "stop_loss": stop,
+            "take_profit": target,
+            "status": "pending",
+            "recorded_at": recorded_at,
+            "updated_at": recorded_at,
+            "quantity": None,
+            "opened_at": None,
+            "closed_at": None,
+            "reason": None,
+        }
+        self._signals[signal_id] = signal
+        self._append_audit("signal_recorded", recorded_at, symbol, signal_id, {
+            "side": side, "entry_price": entry, "stop_loss": stop, "take_profit": target,
+        })
+        return copy.deepcopy(signal)
+
+    def get_signal(self, signal_id):
+        signal_id = _signal_id(signal_id)
+        if signal_id not in self._signals:
+            raise KeyError(f"unknown signal {signal_id}")
+        return copy.deepcopy(self._signals[signal_id])
+
+    def open_signal(self, signal_id, quantity, opened_at=None):
+        signal_id = _signal_id(signal_id)
+        signal = self._signals.get(signal_id)
+        if signal is None:
+            raise KeyError(f"unknown signal {signal_id}")
+        if signal["status"] != "pending":
+            raise ValueError(f"signal {signal_id} is {signal['status']}, not pending")
+        opened_at = _timestamp(opened_at)
+        if opened_at < signal["recorded_at"]:
+            raise ValueError("opened_at cannot be earlier than recorded_at")
+        self._open_trade(
+            signal["symbol"], signal["side"], signal["entry_price"], quantity,
+            signal["stop_loss"], signal["take_profit"], opened_at, signal_id,
+        )
+        signal.update(status="open", quantity=_number(quantity, "quantity"),
+                       opened_at=opened_at, updated_at=opened_at)
+        self._append_audit("signal_opened", opened_at, signal["symbol"], signal_id, {
+            "quantity": signal["quantity"],
+        })
+        return copy.deepcopy(signal)
+
+    def _finish_pending_signal(self, signal_id, status, at=None, reason=None):
+        signal_id = _signal_id(signal_id)
+        signal = self._signals.get(signal_id)
+        if signal is None:
+            raise KeyError(f"unknown signal {signal_id}")
+        if signal["status"] != "pending":
+            raise ValueError(f"signal {signal_id} is {signal['status']}, not pending")
+        at = _timestamp(at)
+        if at < signal["recorded_at"]:
+            raise ValueError("lifecycle timestamp cannot be earlier than recorded_at")
+        if reason is not None and (not isinstance(reason, str) or not reason.strip()):
+            raise ValueError("reason must be a non-empty string")
+        signal.update(status=status, updated_at=at, reason=reason.strip() if reason else status)
+        self._append_audit(f"signal_{status}", at, signal["symbol"], signal_id, {
+            "reason": signal["reason"],
+        })
+        return copy.deepcopy(signal)
+
+    def cancel_signal(self, signal_id, at=None, reason="cancelled"):
+        return self._finish_pending_signal(signal_id, "cancelled", at, reason)
+
+    def expire_signal(self, signal_id, at=None, reason="expired"):
+        return self._finish_pending_signal(signal_id, "expired", at, reason)
+
+    def mark_price(self, symbol, price, at=None):
         symbol = _symbol(symbol)
         if symbol not in self._open_trades:
             raise KeyError(f"no open trade for {symbol}")
         self._open_trades[symbol]["mark_price"] = _number(price, "price")
+        trade = self._open_trades[symbol]
+        self._append_audit("price_marked", at, symbol, trade["signal_id"], {
+            "price": trade["mark_price"],
+        })
         return copy.deepcopy(self._open_trades[symbol])
 
     def close_trade(self, symbol, exit_price, closed_at=None, reason="manual"):
@@ -143,6 +266,16 @@ class PaperTradingLedger:
         }
         del self._open_trades[symbol]
         self._closed_trades.append(closed)
+        self._append_audit("trade_closed", closed_at, symbol, trade["signal_id"], {
+            "exit_price": exit_price, "pnl": closed["pnl"], "reason": closed["reason"],
+        })
+        if trade["signal_id"] is not None:
+            signal = self._signals[trade["signal_id"]]
+            terminal_status = "expired" if closed["reason"].lower() == "expired" else "closed"
+            signal.update(status=terminal_status, updated_at=closed_at, closed_at=closed_at, reason=closed["reason"])
+            self._append_audit(f"signal_{terminal_status}", closed_at, symbol, trade["signal_id"], {
+                "exit_price": exit_price, "pnl": closed["pnl"], "reason": closed["reason"],
+            })
         return copy.deepcopy(closed)
 
     def to_dict(self):
@@ -151,12 +284,131 @@ class PaperTradingLedger:
             "starting_balance": self.starting_balance,
             "open_trades": self.open_trades,
             "closed_trades": self.closed_trades,
+            "signals": self.signals,
+            "audit_log": self.audit_log,
         }
 
     @classmethod
+    def _validate_signals(cls, signals):
+        validated = {}
+        for key, signal in signals.items():
+            signal_id = _signal_id(key)
+            if not isinstance(signal, dict) or signal.get("signal_id") != signal_id:
+                raise ValueError("invalid signal record")
+            symbol, side, entry, stop, target = cls._validate_setup(
+                signal.get("symbol"), signal.get("side"), signal.get("entry_price"),
+                signal.get("stop_loss"), signal.get("take_profit"),
+            )
+            status = signal.get("status")
+            if status not in ("pending", "open", "closed", "cancelled", "expired"):
+                raise ValueError("invalid signal status")
+            recorded_at = _timestamp(signal.get("recorded_at"))
+            updated_at = _timestamp(signal.get("updated_at"))
+            if updated_at < recorded_at:
+                raise ValueError("signal updated_at cannot precede recorded_at")
+
+            quantity, opened_at, closed_at = signal.get("quantity"), signal.get("opened_at"), signal.get("closed_at")
+            reason = signal.get("reason")
+            if status in ("open", "closed") or (status == "expired" and quantity is not None):
+                quantity = _number(quantity, "quantity")
+                opened_at = _timestamp(opened_at)
+                if opened_at < recorded_at:
+                    raise ValueError("signal opened_at cannot precede recorded_at")
+            elif any(value is not None for value in (quantity, opened_at)):
+                raise ValueError("non-open signal cannot contain trade-open fields")
+
+            if status == "closed" or (status == "expired" and quantity is not None):
+                closed_at = _timestamp(closed_at)
+                if closed_at < opened_at:
+                    raise ValueError("signal closed_at cannot precede opened_at")
+                if not isinstance(reason, str) or not reason.strip():
+                    raise ValueError("terminal signal reason must be non-empty")
+            elif closed_at is not None:
+                raise ValueError("signal without a closed trade cannot have closed_at")
+
+            if status in ("cancelled", "expired") and quantity is None:
+                if not isinstance(reason, str) or not reason.strip():
+                    raise ValueError("terminal signal reason must be non-empty")
+            elif status in ("pending", "open") and reason is not None:
+                raise ValueError("non-terminal signal cannot have a terminal reason")
+
+            validated[signal_id] = {
+                "signal_id": signal_id,
+                "symbol": symbol,
+                "side": side,
+                "entry_price": entry,
+                "stop_loss": stop,
+                "take_profit": target,
+                "status": status,
+                "recorded_at": recorded_at,
+                "updated_at": updated_at,
+                "quantity": quantity,
+                "opened_at": opened_at,
+                "closed_at": closed_at,
+                "reason": reason.strip() if isinstance(reason, str) else reason,
+            }
+        return validated
+
+    @staticmethod
+    def _validate_signal_links(ledger):
+        open_by_id = {
+            trade["signal_id"]: trade for trade in ledger._open_trades.values()
+            if trade["signal_id"] is not None
+        }
+        closed_by_id = {
+            trade["signal_id"]: trade for trade in ledger._closed_trades
+            if trade["signal_id"] is not None
+        }
+        if len(open_by_id) != sum(t["signal_id"] is not None for t in ledger._open_trades.values()):
+            raise ValueError("multiple open trades linked to one signal")
+        if len(closed_by_id) != sum(t["signal_id"] is not None for t in ledger._closed_trades):
+            raise ValueError("multiple closed trades linked to one signal")
+        for signal_id, signal in ledger._signals.items():
+            trade = open_by_id.get(signal_id)
+            closed = closed_by_id.get(signal_id)
+            if signal["status"] == "open":
+                if (trade is None or trade["symbol"] != signal["symbol"] or trade["side"] != signal["side"]
+                        or trade["entry_price"] != signal["entry_price"] or trade["quantity"] != signal["quantity"]
+                        or trade["opened_at"] != signal["opened_at"]):
+                    raise ValueError("open signal does not match its open trade")
+            elif signal["status"] == "closed" or (signal["status"] == "expired" and signal["quantity"] is not None):
+                if (closed is None or closed["symbol"] != signal["symbol"] or closed["side"] != signal["side"]
+                        or closed["entry_price"] != signal["entry_price"] or closed["quantity"] != signal["quantity"]
+                        or closed["opened_at"] != signal["opened_at"] or closed["closed_at"] != signal["closed_at"]):
+                    raise ValueError("closed signal does not match its closed trade")
+            elif trade is not None or closed is not None:
+                raise ValueError("pending or cancelled signal cannot have a trade")
+        if set(open_by_id) - set(ledger._signals) or set(closed_by_id) - set(ledger._signals):
+            raise ValueError("trade references an unknown signal")
+        if any(event["signal_id"] is not None and event["signal_id"] not in ledger._signals for event in ledger._audit_log):
+            raise ValueError("audit event references an unknown signal")
+
+    @staticmethod
+    def _validate_audit_log(audit_log):
+        validated = []
+        for index, event in enumerate(audit_log, 1):
+            if not isinstance(event, dict) or type(event.get("sequence")) is not int or event["sequence"] != index:
+                raise ValueError("invalid audit sequence")
+            name, details = event.get("event"), event.get("details")
+            if not isinstance(name, str) or not name.strip() or not isinstance(details, dict):
+                raise ValueError("invalid audit event")
+            signal_id = event.get("signal_id")
+            symbol = event.get("symbol")
+            validated.append({
+                "sequence": index,
+                "event": name,
+                "at": _timestamp(event.get("at")),
+                "symbol": _symbol(symbol) if symbol is not None else None,
+                "signal_id": _signal_id(signal_id) if signal_id is not None else None,
+                "details": copy.deepcopy(details),
+            })
+        return validated
+
+    @classmethod
     def from_dict(cls, data):
-        if not isinstance(data, dict) or type(data.get("version")) is not int or data.get("version") != _VERSION:
+        if not isinstance(data, dict) or type(data.get("version")) is not int or data.get("version") not in (1, _VERSION):
             raise ValueError("unsupported or invalid ledger version")
+        version = data["version"]
         ledger = cls(data.get("starting_balance"))
         open_trades = data.get("open_trades")
         closed_trades = data.get("closed_trades")
@@ -171,6 +423,9 @@ class PaperTradingLedger:
                 trade.get("stop_loss"), trade.get("take_profit"), trade.get("opened_at"),
             )
             ledger.mark_price(symbol, trade.get("mark_price"))
+            ledger._open_trades[symbol]["signal_id"] = (
+                _signal_id(trade["signal_id"]) if trade.get("signal_id") is not None else None
+            )
 
         for trade in closed_trades:
             if not isinstance(trade, dict):
@@ -199,7 +454,7 @@ class PaperTradingLedger:
             saved_pnl = _number(trade.get("pnl"), "pnl", allow_zero=True, allow_negative=True)
             if not math.isclose(pnl, saved_pnl, rel_tol=1e-12, abs_tol=1e-12):
                 raise ValueError("closed trade P&L does not match its prices and quantity")
-            ledger._closed_trades.append({
+            closed = {
                 "symbol": symbol,
                 "side": side,
                 "entry_price": entry,
@@ -212,7 +467,21 @@ class PaperTradingLedger:
                 "closed_at": closed_at,
                 "reason": reason.strip(),
                 "pnl": pnl,
-            })
+                "signal_id": _signal_id(trade["signal_id"]) if trade.get("signal_id") is not None else None,
+            }
+            ledger._closed_trades.append(closed)
+
+        if version == 1:
+            ledger._audit_log = []
+            return ledger
+
+        signals = data.get("signals")
+        audit_log = data.get("audit_log")
+        if not isinstance(signals, dict) or not isinstance(audit_log, list):
+            raise ValueError("invalid signal lifecycle or audit log")
+        ledger._signals = cls._validate_signals(signals)
+        ledger._audit_log = cls._validate_audit_log(audit_log)
+        cls._validate_signal_links(ledger)
         return ledger
 
     def save(self, path):
