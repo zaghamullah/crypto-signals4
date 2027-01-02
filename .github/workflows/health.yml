@@ -1,0 +1,41 @@
+name: System health
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  health:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check Binance, state integrity, and repository configuration
+        run: |
+          python - <<'PY'
+          import json, urllib.request
+          from config_manager import load
+          cfg, status = load("config.json", ".")
+          checks = {}
+          for url in ("https://data-api.binance.vision/api/v3/time",
+                      "https://api.binance.com/api/v3/time"):
+              try:
+                  with urllib.request.urlopen(url, timeout=10) as r:
+                      checks["market_api"] = r.status == 200
+                  if checks["market_api"]:
+                      break
+              except Exception:
+                  checks["market_api"] = False
+          checks["config"] = status["ok"]
+          checks["live_trading"] = cfg["trading"]["trading_enabled"] is False
+          print(json.dumps(checks, sort_keys=True))
+          if not all(checks.values()):
+              raise SystemExit(1)
+          PY

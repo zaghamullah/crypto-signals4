@@ -155,7 +155,7 @@ async function run(){
  if(cfg.dl){const a=await get("DefiLlama",["https://stablecoins.llama.fi/stablecoincharts/all"]);let ok=false;if(a&&a.length>8){try{const x=a[a.length-1].totalCirculatingUSD.peggedUSD,y=a[a.length-8].totalCirculatingUSD.peggedUSD;ctx.push(`Stablecoin supply ${sg(pc(x,y))} in 7d`);ok=true}catch(e){}}src.push(["Stablecoins",ok,why.DefiLlama||(ok?"":"unexpected data")])}
  const z=await get("FearGreed",["https://api.alternative.me/fng/?limit=1"]);if(z){const q=z.data[0];ctx.push(`Fear &amp; Greed ${q.value} (${q.value_classification})`)}src.push(["Fear&amp;Greed",!!z,why.FearGreed]);
  const a=Math.max(0,Math.min(100,d.a+adj)),g=a>=T.great?"GREAT":a>=T.good?"GOOD":null,fin=d.range&&g!="GREAT"?null:g,atr=S.atr[i];
- const sl=B?live-1.5*atr:live+1.5*atr,tp=B?live+3*atr:live-3*atr,bt=backtest(S);
+ const sl=B?live-1.5*atr:live+1.5*atr,tp=B?live+2.7*atr:live-2.7*atr,bt=backtest(S);
  const risk=cfg.acct*cfg.risk/100,units=risk/Math.abs(live-sl);
  const reg=S.adx[i]<18?"Range (ADX "+S.adx[i].toFixed(0)+")":S.adx[i]>=25?"Strong trend (ADX "+S.adx[i].toFixed(0)+")":"Weak trend (ADX "+S.adx[i].toFixed(0)+")";
  let h=`<div class="bx v"><div><b class="${B?"ps":"nt"}">${fin?fin+" "+d.side:"WAIT"}</b><small>${fin?"Score "+a.toFixed(0)+"% after filters":d.range&&a>=T.good?"Range market: trend signals blocked":"Score "+a.toFixed(0)+"% is below "+T.good+"%"} · leaning ${d.side.toLowerCase()}</small></div><div style="text-align:right"><b>${a.toFixed(0)}%</b><small>${sym.replace("USDT","")} · ${itv}</small></div></div>
@@ -163,7 +163,7 @@ async function run(){
  <h2>Parameters (right = bullish, left = bearish)</h2>${meter("Trend",d.P.Trend,18)}${meter("Momentum",d.P.Momentum,10)}${meter("Volatility",d.P.Volatility,8)}${meter("Flow",d.P.Flow,8)}${meter("Patterns",d.P.Patterns,8)}${meter("SMC",d.P.SMC,20)}
  ${notes.length?`<h2>Filters</h2><ul>${notes.map(x=>`<li>${x}</li>`).join("")}</ul>`:""}
  ${rs_.length?`<h2>Patterns and smart-money signals</h2><ul>${rs_.map(x=>`<li>${x}</li>`).join("")}</ul>`:""}
- <h2>Trade plan (1.5 ATR stop, 2:1 target)</h2><div class="g"><div>Entry<b>${f(live)}</b></div><div>Stop<b class="nt">${f(sl)} (${sg(pc(sl,live))})</b></div><div>Target<b class="ps">${f(tp)} (${sg(pc(tp,live))})</b></div></div>
+ <h2>Trade plan (1.5 ATR stop, 1.8:1 target)</h2><div class="g"><div>Entry<b>${f(live)}</b></div><div>Stop<b class="nt">${f(sl)} (${sg(pc(sl,live))})</b></div><div>Target<b class="ps">${f(tp)} (${sg(pc(tp,live))})</b></div></div>
  <div class="bx note">Risk calculator: with $${cfg.acct} and ${cfg.risk}% risk, the stop loses about <b>$${risk.toFixed(2)}</b>. Size ≈ <b>${units<1?units.toPrecision(3):units.toFixed(2)}</b> ${sym.replace("USDT","")} (≈ $${(units*live).toFixed(0)}, ${(units*live/cfg.acct).toFixed(1)}× your account).</div>
  <h2>Quick backtest on the last ${n} candles</h2><div class="bx">${bt.N?`<b>${bt.wr.toFixed(0)}% win rate</b> over ${bt.N} trades (${bt.w} won, ${bt.l} lost) · expectancy <b class="${bt.ex<0?"nt":"ps"}">${bt.ex>=0?"+":""}${bt.ex.toFixed(2)}R</b> per trade<p class="note">Break-even is 33%. Same trend, momentum, volatility, flow, pattern and smart-money rules, ${itv} candles, no fees, past results only. ${bt.N<20?"Fewer than 20 trades is not reliable.":""}</p>`:'<p class="note">No GOOD or GREAT signals appeared in this period.</p>'}</div>
  ${ctx.length?`<h2>Market context (not scored)</h2><div class="chips">${ctx.map(x=>`<span class="chip">${x}</span>`).join("")}</div>`:""}

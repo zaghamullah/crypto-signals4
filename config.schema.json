@@ -472,7 +472,7 @@
    "min": 1,
    "max": 5,
    "mode": "advanced",
-   "default": 2.0,
+   "default": 1.8,
    "description": "Reward to risk in atr mode"
   },
   {

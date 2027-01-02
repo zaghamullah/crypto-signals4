@@ -132,7 +132,7 @@
   },
   "exit_management": {
     "exit_mode": "atr",
-    "rr": 2.0,
+    "rr": 1.8,
     "min_rr": 1.5,
     "smc_buffer": 0.4,
     "tp_buffer": 0.15

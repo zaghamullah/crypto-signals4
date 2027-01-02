@@ -55,7 +55,7 @@ DEFAULTS = {
                     "conflicting_indicators": True, "min_rr": True, "htf_ltf_conflict": True, "news_event": False},
         "adx_min": 18, "low_volume_ratio": 0.5, "max_atr_pct": 6.0,
     },
-    "exit_management": {"exit_mode": "atr", "rr": 2.0, "min_rr": 1.5, "smc_buffer": 0.4, "tp_buffer": 0.15},
+    "exit_management": {"exit_mode": "atr", "rr": 1.8, "min_rr": 1.5, "smc_buffer": 0.4, "tp_buffer": 0.15},
     "concepts": {c: {"enabled": True, "weight": 1.0} for c in CONCEPTS},
     "logging": {"keep_deliveries": 100},
 }

@@ -170,6 +170,30 @@ class EngineTests(unittest.TestCase):
                                    max_exposure_pct=S.POSITION_MAX_EXPOSURE_PCT)
         self.assertEqual(quantity, 10)
 
+    def test_broad_market_regime_closes_only_opposing_paper_trades(self):
+        st = {
+            "open": {
+                "BTCUSDT": {"sym": "BTCUSDT", "side": "BUY", "entry": 100, "sl": 95, "tp": 118,
+                            "time": 1, "quantity": 10, "signal_id": "BTCUSDT-1"},
+                "ETHUSDT": {"sym": "ETHUSDT", "side": "SELL", "entry": 50, "sl": 55, "tp": 41,
+                            "time": 1, "quantity": 20, "signal_id": "ETHUSDT-1"},
+            },
+            "signals": {"BTCUSDT": "BUY", "ETHUSDT": "SELL"},
+            "stats": {"tp": 0, "sl": 0, "exp": 0, "pnl": 0.0, "grades": {}},
+            "history": [],
+            "signal_instances": [
+                {"signal_id": "BTCUSDT-1", "sym": "BTCUSDT", "status": "open"},
+                {"signal_id": "ETHUSDT-1", "sym": "ETHUSDT", "status": "open"},
+            ],
+        }
+        regime = {"regime": "bullish", "bullish": 0.8, "bearish": 0.2, "sample": 10}
+        S.close_opposing_market_trades(st, regime, {"BTCUSDT": 110, "ETHUSDT": 45})
+        self.assertIn("BTCUSDT", st["open"])
+        self.assertNotIn("ETHUSDT", st["open"])
+        self.assertEqual(st["market_actions"][0]["closed_side"], "SELL")
+        eth_instance = next(x for x in st["signal_instances"] if x["sym"] == "ETHUSDT")
+        self.assertEqual(eth_instance["status"], "closed")
+
     def test_analysis_runs_on_many_random_series(self):
         for seed in range(40):
             r = S.analyze_full(candles(seed, drift=(seed % 5 - 2) * 0.001))

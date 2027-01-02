@@ -869,6 +869,8 @@ def result_block(t, kind, exit_price, pnl, mfe=None):
         head = f"✅ <b>TARGET HIT · {pair(t['sym'])}</b> ({tag})"
     elif kind == "sl":
         head = f"❌ <b>STOP-LOSS HIT · {pair(t['sym'])}</b> ({tag})"
+    elif kind == "market_close":
+        head = f"🛡 <b>MARKET-RISK CLOSE · {pair(t['sym'])}</b> ({tag})"
     else:
         head = f"⌛ <b>TRADE EXPIRED · {pair(t['sym'])}</b> ({tag})"
     return (f"{head}\n➡️ Entry: <code>{fmt(t['entry'])}</code>\n"
@@ -888,6 +890,9 @@ def load_state():
     if "signals" not in st:
         st = {"signals": {k: v for k, v in st.items() if isinstance(v, str)}}
     st.setdefault("open", {})
+    st.setdefault("signal_instances", [])
+    st.setdefault("market_actions", [])
+    st.setdefault("health", {})
     st.setdefault("stats", {"tp": 0, "sl": 0, "exp": 0, "pnl": 0.0})
     st["stats"].setdefault("grades", {})
     return st
@@ -948,6 +953,86 @@ def update_post(st):
         if r:
             st["stats"]["fake"] = st["stats"].get("fake", 0) + 1
     st["post"] = keep
+
+
+def market_regime_from_scores(results, minimum_coins=10, threshold=0.70):
+    """Require broad directional agreement before closing opposing paper trades."""
+    scores = [r["score"] for _, r in results if isinstance(r, dict) and "score" in r]
+    if len(scores) < minimum_coins:
+        return {"regime": "insufficient", "bullish": 0.0, "bearish": 0.0,
+                "sample": len(scores)}
+    bullish = sum(score > 0 for score in scores) / len(scores)
+    bearish = 1.0 - bullish
+    if bullish >= threshold:
+        regime = "bullish"
+    elif bearish >= threshold:
+        regime = "bearish"
+    else:
+        regime = "mixed"
+    return {"regime": regime, "bullish": bullish, "bearish": bearish,
+            "sample": len(scores), "threshold": threshold}
+
+
+def close_opposing_market_trades(st, market_state, current_prices):
+    """Close BUY trades in broad bearish markets and SELL trades in broad bullish markets."""
+    if not isinstance(st, dict):
+        return 0
+    regime = market_state.get("regime")
+    if regime not in ("bullish", "bearish"):
+        return 0
+    accounting = initialize_risk_accounting(st)
+    closed_now = 0
+    for symbol in list(st.get("open", {})):
+        trade = st["open"][symbol]
+        should_close = ((regime == "bullish" and trade["side"] == "SELL")
+                        or (regime == "bearish" and trade["side"] == "BUY"))
+        if not should_close:
+            continue
+        exit_price = float(current_prices.get(symbol, trade["entry"]))
+        pnl = pct(exit_price, trade["entry"]) if trade["side"] == "BUY" else pct(trade["entry"], exit_price)
+        quantity = trade.get("quantity", 0.0)
+        if not isinstance(quantity, (int, float)) or isinstance(quantity, bool):
+            quantity = 0.0
+        account_pnl = ((exit_price - trade["entry"]) if trade["side"] == "BUY"
+                       else (trade["entry"] - exit_price)) * quantity
+        accounting["realized_pnl"] += account_pnl
+        accounting["peak_equity"] = max(
+            accounting["peak_equity"],
+            accounting["starting_balance"] + accounting["realized_pnl"],
+        )
+        kind = "market_close"
+        st["stats"][kind] = st["stats"].get(kind, 0) + 1
+        st["stats"]["pnl"] = round(st["stats"]["pnl"] + pnl, 4)
+        hist = st.setdefault("history", [])
+        hist.append({
+            "sym": symbol, "side": trade["side"], "grade": trade.get("grade"),
+            "result": kind, "pnl": round(pnl, 3), "account_pnl": round(account_pnl, 2),
+            "mfe": trade.get("feat", {}).get("score", 0), "opened": int(trade["time"]),
+            "closed": int(time.time()), "reason": f"{regime} market regime",
+            "v2": trade.get("v2"),
+        })
+        del hist[:-1000]
+        st["open"].pop(symbol)
+        st["signals"].pop(symbol, None)
+        for instance in reversed(st.setdefault("signal_instances", [])):
+            if instance.get("signal_id") == trade.get("signal_id") or (
+                not trade.get("signal_id") and instance.get("sym") == symbol and instance.get("status") == "open"
+            ):
+                instance["status"] = "closed"
+                instance["closed"] = int(time.time())
+                instance["result"] = kind
+                instance["exit"] = exit_price
+                break
+        st.setdefault("market_actions", []).append({
+            "at": int(time.time()), "sym": symbol, "closed_side": trade["side"],
+            "regime": regime, "exit_price": exit_price, "pnl": round(pnl, 3),
+        })
+        del st["market_actions"][:-100]
+        closed_now += 1
+        send_long([result_block(trade, kind, exit_price, pnl, 0)],
+                  header=f"🛡 <b>Opposing trade closed</b> · {regime} market",
+                  footer=record_line(st["stats"]), kind="trade_close")
+    return closed_now
 
 
 def _history_cash_pnl(trade, starting):
@@ -1053,6 +1138,16 @@ def update_open_trades(st):
             continue
         kind, exit_p, mfe = res
         t = st["open"].pop(sym)
+        st["signals"].pop(sym, None)
+        for instance in reversed(st.setdefault("signal_instances", [])):
+            if instance.get("signal_id") == t.get("signal_id") or (
+                not t.get("signal_id") and instance.get("sym") == sym and instance.get("status") == "open"
+            ):
+                instance["status"] = "closed"
+                instance["closed"] = int(time.time())
+                instance["result"] = kind
+                instance["exit"] = exit_p
+                break
         pnl = pct(exit_p, t["entry"]) if t["side"] == "BUY" else pct(t["entry"], exit_p)
         account_pnl = ((exit_p - t["entry"]) if t["side"] == "BUY" else (t["entry"] - exit_p)) * t["quantity"] \
             if isinstance(t.get("quantity"), (int, float)) and not isinstance(t.get("quantity"), bool) \
@@ -1203,7 +1298,7 @@ def status_message(st, scanned, n_pre, n_sent, near, err_syms, skipped_vol, mode
             + (f"\n\n{rec}" if rec else ""))
 
 
-def write_dashboard(st, coins, rated, macro, mode=None, blocked=0, health=None, loss_risk=None):
+def write_dashboard(st, coins, rated, macro, mode=None, blocked=0, health=None, loss_risk=None, market_regime=None):
     """Small JSON snapshot for the web dashboard (never allowed to break the bot)."""
     try:
         out = {"t": int(time.time()), "interval": INTERVAL, "macro": macro or {},
@@ -1211,6 +1306,7 @@ def write_dashboard(st, coins, rated, macro, mode=None, blocked=0, health=None, 
                "mode": mode, "blocked": blocked, "health": health, "engine": ENGINE,
                "trading": {"signals_enabled": SIGNALS_ENABLED, "trading_enabled": False, "mode": "paper"},
                "risk_gate": loss_risk,
+               "market_regime": market_regime,
                "config": {"ok": CFG_STATUS["ok"], "source": CFG_STATUS["source"], "profile": CFG_STATUS["profile"], "hash": CFG_STATUS["hash"],
                           "errors": CFG_STATUS["errors"][:8], "warnings": CFG_STATUS["warnings"][:8],
                           "history": CFG_STATUS.get("history", []), "effective": CFG},
@@ -1385,6 +1481,11 @@ def main():
     if btc:
         bc = btc["d"]["c"]
         ctx = {"btc_dir": 1 if ema(bc, 50)[-1] > ema(bc, 200)[-1] else -1, "btc_ret": bc[-1] / bc[-25] - 1}
+    market_state = market_regime_from_scores(results)
+    market_closed = close_opposing_market_trades(st, market_state, current_prices)
+    if market_closed:
+        closed_now += market_closed
+        loss_risk = loss_gate(st, current_prices, analysis_by_symbol)
     cands.sort(key=lambda x: -abs(x["c1"]["score"]))
     deep = cands[:MAX_DEEP]
     with ThreadPoolExecutor(max_workers=WORKERS) as ex:
@@ -1486,10 +1587,18 @@ def main():
 
     blocks = []
     for c in sent_now:
+        prior = [
+            item for item in st.get("signal_instances", [])
+            if item.get("sym") == c["sym"] and item.get("side") == c["side"]
+        ]
+        signal_id = f'{c["sym"]}-{int(time.time())}'
+        relation = "reentry" if prior else "standalone"
+        parent_id = prior[-1].get("signal_id") if prior else None
         t = {"sym": c["sym"], "side": c["side"], "entry": c["c1"]["entry"], "sl": c["sl"], "tp": c["tp"],
              "grade": c["grade"], "time": time.time(), "fin": c["fin"], "mtf": c["mtf"],
              "quantity": c["quantity"], "risk_cash": c["risk_cash"],
-             "correlation_group": c["correlation_group"], "sizing_source": "planned"}
+             "correlation_group": c["correlation_group"], "sizing_source": "planned",
+             "signal_id": signal_id, "parent_signal_id": parent_id, "relation": relation}
         sgn = c["fin"]["side_sign"]
         feat = {"score": abs(c["fin"]["total"]), "s1": abs(c["c1"]["score"]),
                 "parts": {k: v * sgn for k, v in c["fin"]["capped"].items()},
@@ -1500,11 +1609,18 @@ def main():
             k: t[k] for k in (
                 "sym", "side", "entry", "sl", "tp", "time", "grade",
                 "quantity", "risk_cash", "correlation_group", "sizing_source",
+                "signal_id", "parent_signal_id", "relation",
             )
         }
         st["open"][c["sym"]]["feat"] = feat
         if c.get("v2"):
             st["open"][c["sym"]]["v2"] = {"score": c["v2"]["score"], "verdict": c["v2"]["verdict"], "pass": c["v2"]["pass"]}
+        st.setdefault("signal_instances", []).append({
+            "signal_id": signal_id, "parent_signal_id": parent_id, "relation": relation,
+            "sym": c["sym"], "side": c["side"], "entry": c["c1"]["entry"],
+            "sl": c["sl"], "tp": c["tp"], "time": int(time.time()), "status": "open",
+        })
+        del st["signal_instances"][:-1000]
         new_sig[c["sym"]] = c["side"]
         blocks.append(signal_block(t))
 
@@ -1549,7 +1665,7 @@ def main():
             st["daily"] = today
     write_dashboard(st, coins, rated, macro, mode, blocked,
                     {"coins": len(symbols), "setups": len(cands), "errors": err_syms[:5], "quiet": quiet},
-                    loss_risk)
+                    loss_risk, market_state)
     with open(STATE_FILE, "w") as f:
         json.dump(st, f, indent=1, sort_keys=True)
     if errors > len(symbols) // 2:

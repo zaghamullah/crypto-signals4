@@ -1,4 +1,4 @@
-name: Paper ledger reconciliation
+name: Paper state reconciliation
 
 on:
   workflow_dispatch:
@@ -17,12 +17,48 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Reconcile standalone ledger
-        env:
-          PAPER_LEDGER: paper-ledger.json
+      - name: Load data branch
         run: |
-          if [ -f "$PAPER_LEDGER" ]; then
-            python paper_actions.py reconcile --file "$PAPER_LEDGER"
-          else
-            echo "No paper ledger present; reconciliation has no state to check."
+          mkdir -p data
+          if git ls-remote --exit-code --heads origin data >/dev/null 2>&1; then
+            git fetch --depth=1 origin data
+            git archive FETCH_HEAD | tar -x -C data
           fi
+      - name: Reconcile canonical paper state
+        run: |
+          python - <<'PY'
+          import json, time
+          from pathlib import Path
+          p = Path("data/state.json")
+          if not p.exists():
+              print("No canonical paper state; reconciliation skipped.")
+              raise SystemExit(0)
+          st = json.loads(p.read_text())
+          now = time.time()
+          issues = []
+          for symbol, trade in st.get("open", {}).items():
+              age = now - float(trade.get("time", now))
+              if age > 86400:
+                  issues.append({"kind": "stale_open_trade", "symbol": symbol, "age_seconds": age})
+          seen = set()
+          for symbol, side in st.get("signals", {}).items():
+              key = (symbol, side)
+              if key in seen:
+                  issues.append({"kind": "duplicate_signal", "symbol": symbol, "side": side})
+              seen.add(key)
+          report = {"at": int(now), "ok": not issues, "issues": issues}
+          (p.parent / "reconciliation.json").write_text(json.dumps(report, indent=1, sort_keys=True))
+          print(json.dumps(report, sort_keys=True))
+          PY
+      - name: Publish reconciliation report
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd data
+          rm -rf .git
+          git init -q -b data
+          git config user.name "reconciliation-bot"
+          git config user.email "reconciliation-bot@users.noreply.github.com"
+          git add -A
+          git commit -q -m "reconciliation"
+          git push -q -f "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" data

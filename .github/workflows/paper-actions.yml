@@ -1,0 +1,88 @@
+name: Paper signal actions
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "manual = add/open paper signal, close = manual close, adjust = change SL/TP"
+        required: true
+        type: choice
+        options: [manual, close, adjust, state-status]
+      symbol:
+        description: "USDT pair, for example BTCUSDT"
+        required: false
+      side:
+        description: "BUY or SELL for manual signals"
+        required: false
+        type: choice
+        options: ["", BUY, SELL]
+      entry:
+        description: "Manual entry price"
+        required: false
+      stop:
+        description: "Manual stop-loss or adjusted stop"
+        required: false
+      target:
+        description: "Manual target or adjusted target"
+        required: false
+      price:
+        description: "Actual/estimated close price"
+        required: false
+      reason:
+        description: "Close reason"
+        required: false
+        default: manual
+
+permissions:
+  contents: write
+
+concurrency:
+  group: paper-actions
+  cancel-in-progress: false
+
+jobs:
+  act:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Load data branch
+        run: |
+          mkdir -p data
+          git fetch --depth=1 origin data
+          git archive FETCH_HEAD | tar -x -C data
+      - name: Apply paper action
+        env:
+          ACTION: ${{ inputs.action }}
+          SYMBOL: ${{ inputs.symbol }}
+          SIDE: ${{ inputs.side }}
+          ENTRY: ${{ inputs.entry }}
+          STOP: ${{ inputs.stop }}
+          TARGET: ${{ inputs.target }}
+          PRICE: ${{ inputs.price }}
+          REASON: ${{ inputs.reason }}
+        run: |
+          args=( "$ACTION" --state data/state.json )
+          [ -z "$SYMBOL" ] || args+=( --symbol "$SYMBOL" )
+          [ -z "$SIDE" ] || args+=( --side "$SIDE" )
+          [ -z "$ENTRY" ] || args+=( --entry "$ENTRY" )
+          [ -z "$STOP" ] || args+=( --stop "$STOP" )
+          [ -z "$TARGET" ] || args+=( --target "$TARGET" )
+          [ -z "$PRICE" ] || args+=( --price "$PRICE" )
+          [ -z "$REASON" ] || args+=( --reason "$REASON" )
+          python paper_actions.py "${args[@]}"
+      - name: Publish data branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd data
+          rm -rf .git
+          git init -q -b data
+          git config user.name "paper-actions"
+          git config user.email "paper-actions@users.noreply.github.com"
+          git add -A
+          git commit -q -m "paper action"
+          git push -q -f "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" data

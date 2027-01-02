@@ -1,7 +1,7 @@
 # Three-Phase Completion Criteria
 
 ## Phase 1 — Trading Operations Platform
-- Complete: signal lifecycle and audit, fee-aware P&L, manual close/partial close/level adjustments, UTC loss gates, reconciliation primitives, chart entry/SL/TP/current-price overlays, public data-only dashboard, disabled live trading, CLI paper actions and sequenced/hash audit helpers.
+- Complete: signal lifecycle and audit, fee-aware P&L, manual close/partial close/level adjustments, UTC loss gates, reconciliation primitives, chart entry/SL/TP/current-price overlays, public data-only dashboard, disabled live trading, CLI and GitHub Actions paper actions, and sequenced/hash audit helpers.
 - Remaining gate: production dashboard mutation requires a private authenticated action service; GitHub Pages deliberately cannot hold or execute secrets.
 
 ## Phase 2 — Research and Risk Engine
