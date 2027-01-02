@@ -12,6 +12,12 @@ on:
       step:
         description: "Test every Nth candle (2 is thorough, 4 is faster)"
         default: "2"
+      fee_pct:
+        description: "Estimated taker fee per side, as percent of notional"
+        default: "0.10"
+      slippage_pct:
+        description: "Estimated slippage per side, as percent of notional"
+        default: "0.05"
 
 permissions:
   contents: read
@@ -34,4 +40,6 @@ jobs:
           BT_COINS: ${{ github.event.inputs.coins }}
           BT_CANDLES: ${{ github.event.inputs.candles }}
           BT_STEP: ${{ github.event.inputs.step }}
+          BT_FEE_PCT: ${{ github.event.inputs.fee_pct }}
+          BT_SLIPPAGE_PCT: ${{ github.event.inputs.slippage_pct }}
         run: python backtest.py

@@ -38,7 +38,13 @@ DEFAULTS = {
     "market": {"top_n": 100, "max_deep": 30},
     "trading": {"signals_enabled": True, "trading_enabled": False, "mode": "paper", "sides": "both"},
     "risk_management": {"max_open": 6, "max_same_side": 4, "max_sl_pct": 4.0, "max_alerts_per_run": 15,
-                        "cautious_mode": {"enabled": True, "window": 10, "min_trades": 8, "max_win_rate": 0.2}},
+                        "cautious_mode": {"enabled": True, "window": 10, "min_trades": 8, "max_win_rate": 0.2},
+                        "daily_loss_limit_pct": 2.0, "weekly_loss_limit_pct": 5.0,
+                        "max_drawdown_pct": 10.0, "consecutive_loss_limit": 3, "cooldown_minutes": 60,
+                        "correlated_exposure_pct": 30.0, "fixed_risk_pct": 1.0, "position_max_exposure_pct": 10.0,
+                        "paper_starting_balance": 10000.0,
+                        "partial_exits": {"enabled": True, "tp1_fraction": 0.33, "tp2_fraction": 0.33, "tp3_fraction": 0.34},
+                        "trailing_stop": {"enabled": False, "atr_multiplier": 1.5}},
     "signal_engine": {"engine": "legacy", "pre_score": 25, "good_score": 40, "great_score": 60,
                       "min_confirm_layers": 3, "require_daily_trend": False, "btc_filter": True},
     "signal_quality": {
@@ -49,7 +55,7 @@ DEFAULTS = {
                     "conflicting_indicators": True, "min_rr": True, "htf_ltf_conflict": True, "news_event": False},
         "adx_min": 18, "low_volume_ratio": 0.5, "max_atr_pct": 6.0,
     },
-    "exit_management": {"exit_mode": "atr", "rr": 2.0, "min_rr": 1.5, "smc_buffer": 0.4, "tp_buffer": 0.15},
+    "exit_management": {"exit_mode": "atr", "rr": 1.8, "min_rr": 1.5, "smc_buffer": 0.4, "tp_buffer": 0.15},
     "concepts": {c: {"enabled": True, "weight": 1.0} for c in CONCEPTS},
     "logging": {"keep_deliveries": 100},
 }
@@ -104,6 +110,21 @@ SPEC = {
     "risk_management.max_same_side": ("int", 1, 30, "basic", "Maximum open trades in one direction"),
     "risk_management.max_sl_pct": ("float", 0.5, 15, "basic", "Skip setups whose stop is wider than this %"),
     "risk_management.max_alerts_per_run": ("int", 1, 50, "advanced", "Maximum new signals per run"),
+    "risk_management.daily_loss_limit_pct": ("float", 0.1, 50, "advanced", "Pause new paper signals after this UTC-day loss"),
+    "risk_management.weekly_loss_limit_pct": ("float", 0.1, 50, "advanced", "Pause new paper signals after this UTC-week loss"),
+    "risk_management.max_drawdown_pct": ("float", 0.1, 100, "professional", "Pause when account drawdown reaches this level"),
+    "risk_management.consecutive_loss_limit": ("int", 1, 20, "professional", "Pause after this many consecutive losses"),
+    "risk_management.cooldown_minutes": ("int", 5, 10080, "professional", "Pause duration after a risk gate"),
+    "risk_management.correlated_exposure_pct": ("float", 0.1, 100, "professional", "Maximum exposure to one correlated asset group"),
+    "risk_management.fixed_risk_pct": ("float", 0.1, 10, "professional", "Account percentage risked per trade"),
+    "risk_management.position_max_exposure_pct": ("float", 0.1, 100, "professional", "Maximum account exposure for one position"),
+    "risk_management.paper_starting_balance": ("float", 100, 1000000000, "professional", "Starting paper account balance used for loss gates"),
+    "risk_management.partial_exits.enabled": ("bool", None, None, "advanced", "Use TP1/TP2/TP3 partial exits"),
+    "risk_management.partial_exits.tp1_fraction": ("float", 0.01, 0.98, "professional", "Fraction closed at TP1"),
+    "risk_management.partial_exits.tp2_fraction": ("float", 0.01, 0.98, "professional", "Fraction closed at TP2"),
+    "risk_management.partial_exits.tp3_fraction": ("float", 0.01, 0.98, "professional", "Remaining fraction at TP3"),
+    "risk_management.trailing_stop.enabled": ("bool", None, None, "advanced", "Enable ATR trailing stop"),
+    "risk_management.trailing_stop.atr_multiplier": ("float", 0.1, 10, "professional", "ATR multiplier for the trailing stop"),
     "risk_management.cautious_mode.enabled": ("bool", None, None, "advanced", "After a bad run only the strongest signals are allowed"),
     "risk_management.cautious_mode.window": ("int", 3, 100, "professional", "Closed trades looked at"),
     "risk_management.cautious_mode.min_trades": ("int", 3, 100, "professional", "Minimum closed trades before it can switch on"),
@@ -282,6 +303,11 @@ def build(raw):
         sq["strong_score"] = sq["min_score"]
     if sum(sq["weights"].values()) != 100:
         warnings.append(f"V2 weights add up to {sum(sq['weights'].values())}, not 100; scores are scaled to 100")
+    partial = cfg["risk_management"]["partial_exits"]
+    fractions = (partial["tp1_fraction"], partial["tp2_fraction"], partial["tp3_fraction"])
+    if abs(sum(fractions) - 1.0) > 1e-9:
+        partial.update(tp1_fraction=0.33, tp2_fraction=0.33, tp3_fraction=0.34)
+        warnings.append("partial exit fractions did not sum to 1; restored the 33/33/34 split")
     if raw.get("trading", {}).get("trading_enabled") is True if isinstance(raw.get("trading"), dict) else False:
         warnings.append("trading_enabled=true ignored: exchange trading is not implemented, signals are paper only")
     cfg["trading"]["trading_enabled"] = False

@@ -1,11 +1,14 @@
 """
-Backtest of the bot's own stage-1 rules on Binance 1h history (walk-forward, previous 300 candles only).
-Compares the two exit modes on the same signals (ATR/swing exits vs SMC exits from FVG / order blocks / swings),
+Backtest of the bot's own stage-1 rules on Binance 1h history (temporal holdout, previous 300 candles only).
+Compares ATR/swing and SMC exits after the same strategy analysis; each mode independently tracks one open trade,
 shows results by score band and side, and scores every concept (FVG, sweeps, S/R, trend ...) on its own.
-Limits: past data, no fees or slippage, stage 1 only (no multi-timeframe, order book, derivatives or macro).
+Uses next-candle-open entries and configurable fee/slippage assumptions. Limits: past data, stage 1 only
+(no multi-timeframe, order book, derivatives, funding, variable spreads or market impact).
 """
 import html
+import math
 import os
+import random
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -19,6 +22,9 @@ HORIZON, WINDOW, SPLIT = 72, 300, 0.6
 MODES = ("atr", "smc")
 REG = {}
 FEE = float(os.getenv("BT_FEE_PCT") or 0.10)          # percent per side (Binance spot taker is about 0.10)
+SLIPPAGE = float(os.getenv("BT_SLIPPAGE_PCT") or 0.05)
+if not math.isfinite(FEE) or FEE < 0 or not math.isfinite(SLIPPAGE) or SLIPPAGE < 0:
+    raise ValueError("BT_FEE_PCT and BT_SLIPPAGE_PCT must be finite, non-negative percentages")
 
 
 BTC_CLOSE = {}
@@ -74,8 +80,26 @@ def trend_flags(c, i, buy):
     return out
 
 
+def resolve(D, first, end, buy, entry, sl, tp, dist):
+    """Resolve bars chronologically; gaps fill at the open and ambiguous bars assume the stop."""
+    for j in range(first, end):
+        open_price = D["o"][j]
+        if (open_price <= sl) if buy else (open_price >= sl):
+            return ((open_price - entry) if buy else (entry - open_price)) / dist, j
+        if (open_price >= tp) if buy else (open_price <= tp):
+            return abs(tp - entry) / dist, j
+        hi, lo = D["h"][j], D["l"][j]
+        if (lo <= sl) if buy else (hi >= sl):
+            return ((sl - entry) if buy else (entry - sl)) / dist, j
+        if (hi >= tp) if buy else (lo <= tp):
+            return abs(tp - entry) / dist, j
+    j = end - 1
+    last = D["c"][j]
+    return ((last - entry) if buy else (entry - last)) / dist, j
+
+
 def simulate(sym, D):
-    """Both exit modes share every analysis; each mode runs one trade at a time."""
+    """Evaluate closed-candle signals with next-candle-open fills and one trade at a time per mode."""
     n, split = len(D["c"]), int(len(D["c"]) * SPLIT)
     out = {m: [] for m in MODES}
     free = {m: WINDOW for m in MODES}
@@ -89,7 +113,7 @@ def simulate(sym, D):
         r = S.analyze_full(d)
         sc = r["score"]
         if abs(sc) >= S.PRE_SCORE:
-            side, entry, buy = ("BUY" if sc > 0 else "SELL"), d["now"], sc > 0
+            side, entry, buy = ("BUY" if sc > 0 else "SELL"), D["o"][i + 1], sc > 0
             con = [norm(c, t) for c, items in r["parts"].items() for p, t in items if p != 0 and (p > 0) == buy]
             for m in MODES:
                 if i < free[m]:
@@ -100,23 +124,14 @@ def simulate(sym, D):
                 sl, tp, dist = lv
                 if dist / entry * 100 > S.MAX_SL_PCT:
                     continue
-                res, j = None, i
-                for j in range(i + 1, min(i + 1 + HORIZON, n)):
-                    hi, lo = D["h"][j], D["l"][j]
-                    if (lo <= sl) if buy else (hi >= sl):
-                        res = -1.0
-                        break
-                    if (hi >= tp) if buy else (lo <= tp):
-                        res = abs(tp - entry) / dist
-                        break
-                if res is None:
-                    j = min(i + HORIZON, n - 1)
-                    res = ((D["c"][j] - entry) if buy else (entry - D["c"][j])) / dist
+                res, j = resolve(D, i + 1, min(i + 1 + HORIZON, n), buy, entry, sl, tp, dist)
                 day = D["t"][i] // 86400000 - 1
                 gross = res * dist / entry * 100
-                out[m].append({"side": side, "score": abs(sc), "R": res, "pct": gross,
-                               "Rn": res - 2 * FEE / (dist / entry * 100), "pn": gross - 2 * FEE,
-                               "oos": i >= split, "con": con, "gate": (REG[day] == buy) if day in REG else None,
+                costs = 2 * (FEE + SLIPPAGE)
+                out[m].append({"sym": sym, "side": side, "entry": entry, "score": abs(sc), "R": res, "pct": gross,
+                               "Rn": res - costs / (dist / entry * 100), "pn": gross - costs,
+                               "opened": D["t"][i + 1], "closed": D["t"][j],
+                               "oos": i + 1 >= split, "con": con, "gate": (REG[day] == buy) if day in REG else None,
                                "flags": {**trend_flags(D["c"], i, buy), "btc": (REG[day] == buy) if day in REG else None}})
                 free[m] = j + 1
         i += STEP
@@ -130,14 +145,60 @@ def st(tr):
     lo = [t["R"] for t in tr if t["R"] <= 0]
     pf = sum(w) / abs(sum(lo)) if lo and sum(lo) else float("inf")
     return {"n": len(tr), "wr": len(w) / len(tr) * 100, "R": sum(t["R"] for t in tr) / len(tr),
-            "pct": sum(t["pct"] for t in tr) / len(tr), "pf": pf}
+            "pct": sum(t["pct"] for t in tr) / len(tr), "pf": pf, "dd": max_drawdown_r(tr)}
 
 
-def row(label, s):
+def reliability(n):
+    if n < 30:
+        return "insufficient sample (<30)"
+    if n < 100:
+        return "preliminary sample"
+    return "larger sample (still not predictive)"
+
+
+def monte_carlo(tr, simulations=1000, seed=2026):
+    """Bootstrap net trade R outcomes; assumes independent trades and is not a forecast."""
+    outcomes = [t["Rn"] for t in tr]
+    if not outcomes:
+        return None
+    if len(outcomes) > 2000:
+        stride = len(outcomes) / 2000
+        outcomes = [outcomes[int(i * stride)] for i in range(2000)]
+    rng = random.Random(seed)
+    final_r, drawdowns = [], []
+    for _ in range(simulations):
+        equity = peak = max_dd = 0.0
+        for _ in outcomes:
+            equity += rng.choice(outcomes)
+            peak = max(peak, equity)
+            max_dd = max(max_dd, peak - equity)
+        final_r.append(equity)
+        drawdowns.append(max_dd)
+    final_r.sort()
+    drawdowns.sort()
+    return {
+        "p05_final_r": final_r[int((len(final_r) - 1) * 0.05)],
+        "p95_drawdown_r": drawdowns[int((len(drawdowns) - 1) * 0.95)],
+        "sampled_n": len(outcomes),
+    }
+
+
+def max_drawdown_r(tr):
+    """Peak-to-trough drawdown in R after sorting trades by their simulated close time."""
+    equity = peak = max_dd = 0.0
+    for trade in sorted(tr, key=lambda t: (t.get("closed", 0), t.get("sym", ""))):
+        equity += trade["R"]
+        peak = max(peak, equity)
+        max_dd = max(max_dd, peak - equity)
+    return max_dd
+
+
+def row(label, s, with_drawdown=False):
     if not s:
         return f"{label}: no trades"
     pf = "∞" if s["pf"] == float("inf") else f"{s['pf']:.2f}"
-    return f"{label}: {s['n']} · win {s['wr']:.0f}% · {s['R']:+.2f}R · {s['pct']:+.2f}%/trade · PF {pf}"
+    dd = f" · max DD {s['dd']:.1f}R" if with_drawdown else ""
+    return f"{label}: {s['n']} · win {s['wr']:.0f}% · {s['R']:+.2f}R · {s['pct']:+.2f}%/trade · PF {pf}{dd} · {reliability(s['n'])}"
 
 
 def send_blocks(blocks):
@@ -179,15 +240,36 @@ def main():
         pass
     names = {"atr": "ATR/swing exits (current)", "smc": "SMC exits (FVG / order block / swing)"}
     blocks = [f"🧪 <b>Backtest</b> · {len(syms)} coins · about {CANDLES / 24:.0f} days of 1h candles{span}",
-              "<b>Exit modes on the same signals</b>\n" + "\n".join(row(names[m], st(trades[m])) for m in MODES)
-              + "\nR = multiples of each trade's own stop. %/trade is the average price move, so the two modes compare fairly."]
+              "<b>Exit modes after shared analysis</b>\n" + "\n".join(row(names[m], st(trades[m])) for m in MODES)
+              + "\nEach mode runs independently and may take different trades because of its open-trade lockout. "
+              "R = multiples of each trade's own stop; %/trade is average price move."]
     blocks.append("<b>By direction</b>\n" + "\n".join(
         row(f"{names[m].split(' ')[0]} {sd}", st([t for t in trades[m] if t["side"] == sd])) for m in MODES for sd in ("BUY", "SELL")))
     net = lambda tr: [{**t, "R": t["Rn"], "pct": t["pn"]} for t in tr]
-    blocks.append(f"<b>After fees ({FEE:g}% per side, round trip {2 * FEE:g}%)</b>\n"
+    cost = FEE + SLIPPAGE
+    blocks.append(f"<b>After modeled costs (fee {FEE:g}% + slippage {SLIPPAGE:g}% per side)</b>\n"
                   + "\n".join(row(f"{names[m].split(' ')[0]} {lbl}", st(net([t for t in trades[m] if sd is None or t["side"] == sd])))
                                for m in MODES for lbl, sd in (("all", None), ("BUY", "BUY"), ("SELL", "SELL")))
+                  + f"\nModeled round-trip friction is {2 * cost:g}% of notional. Funding, spread variation, market impact and partial fills are not modeled."
                   + "\nBinance spot cannot sell short. SELL signals need futures or margin, which add funding costs and extra risk.")
+    wf = ["<b>Walk-forward: older 60% vs newer 40% holdout (after modeled costs)</b>"]
+    for mode in MODES:
+        rows = trades[mode]
+        older = st(net([t for t in rows if not t["oos"]]))
+        newer = st(net([t for t in rows if t["oos"]]))
+        wf.append(row(f"{mode.upper()} older", older, with_drawdown=True))
+        wf.append(row(f"{mode.upper()} holdout", newer, with_drawdown=True))
+    blocks.append("\n".join(wf))
+    oos_atr = net([t for t in A if t["oos"]])
+    mc = monte_carlo(oos_atr)
+    if mc:
+        blocks.append(
+            "<b>Bootstrap sensitivity (ATR holdout, after modeled costs)</b>\n"
+            f"5th percentile ending result {mc['p05_final_r']:+.1f}R · "
+            f"95th percentile max drawdown {mc['p95_drawdown_r']:.1f}R over 1,000 resamples "
+            f"of {mc['sampled_n']} representative trades.\n"
+            "Resamples assume independent trades; cross-coin correlation and regime clustering are not captured."
+        )
     lab = []
     for key, label in (("4h", "This coin's 4h trend"), ("12h", "This coin's 12h trend"), ("1d", "This coin's daily trend"),
                        ("majority", "Majority of 4h / 12h / 1d"), ("btc", "BTC daily trend (EMA50 vs EMA200)")):
@@ -233,7 +315,7 @@ def main():
     if a and m:
         verdict.append(("SMC exits did better than ATR exits by " if m["pct"] > a["pct"] else "SMC exits did NOT beat ATR exits: ")
                        + f"{m['pct'] - a['pct']:+.2f}% per trade. Keep exit_mode at 'atr' unless SMC wins clearly with 100+ trades.")
-    verdict.append(f"Break-even win rate is about {100 / (1 + S.RR):.0f}% at 1:{S.RR:g}; SMC exits have varying targets. Past data, no fees or slippage. Rows under 30 trades are unreliable.")
+    verdict.append(f"Break-even win rate is about {100 / (1 + S.RR):.0f}% at 1:{S.RR:g}; SMC exits have varying targets. Results use next-candle-open entries and modeled fees/slippage where labeled. Rows under 30 trades are unreliable.")
     blocks.append("\n".join(verdict))
     msg = "\n\n".join(blocks)
     print(re.sub(r"<[^>]+>", "", msg))

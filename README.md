@@ -8,11 +8,11 @@ Exchange trading is not implemented; `trading_enabled` is always forced off.
 | Layer | Files |
 |---|---|
 | Configuration | `config.json` (your settings, may be sparse), `config.full.json` (every setting with its default), `config.schema.json` (ranges and descriptions), `config_manager.py` (validation, profiles, last-good fallback, versioning) |
-| Signal engines | `signal_once.py` (legacy engine, alerts, trade tracking), `signal_quality.py` (Signal Quality Engine V2, run in `shadow` mode first) |
-| Studies | `backtest.py` (1h crypto, fees, exit modes, concept scorecard), `history.py` (37 markets, daily, older vs newer, fair control) |
+| Signal engines | `signal_once.py` (legacy engine, alerts, trade tracking), `signal_quality.py` (Signal Quality Engine V2, run in `shadow` mode first), `paper_trading.py` (broker-free signal lifecycle, P&L ledger, loss gates, partial/fee/level operations), `trading_operations.py` (sizing, risk, approvals, reconciliation, exports and disabled-by-default broker boundary) |
+| Studies | `backtest.py` (1h crypto, next-candle-open fills, fee/slippage assumptions, older/newer holdout, drawdown and bootstrap sensitivity), `history.py` (37 markets, daily, older vs newer, fair control) |
 | Website | `index.html` (dashboard), `live.html` (scanner), `config.html` (Config Center), `help.html` |
 | Automation | `.github/workflows/signals.yml` (every 5 minutes), `backtest.yml`, `history.yml`, `tests.yml` |
-| Tests | `tests/test_system.py`, run with `python -m unittest discover -s tests -v` |
+| Tests | `tests/test_system.py`, `tests/test_paper_trading.py`, `tests/test_backtest.py`, `tests/test_trading_operations.py`; run with `python -m unittest discover -s tests -v` |
 
 ## Setup
 1. Repository secrets: `TELEGRAM_TOKEN`, `TELEGRAM_CHAT_ID`. Optional: `TELEGRAM_STATUS_TOKEN`, `TELEGRAM_STATUS_CHAT_ID`,
@@ -22,6 +22,8 @@ Exchange trading is not implemented; `trading_enabled` is always forced off.
 3. Run **Crypto signals** once from the Actions tab. The `data` branch (record, dashboard data, config history) is created automatically.
 4. Optional exact 5-minute timing: a cron-job.org job that POSTs `{"ref":"main"}` to
    `https://api.github.com/repos/<owner>/<repo>/actions/workflows/signals.yml/dispatches` with a fine-grained token (Actions read and write).
+5. Backtest assumptions can be set when manually running **Backtest**: fee and estimated slippage are percentages per side. Results still exclude funding, variable spreads, market impact and partial fills; bootstrap resamples are sensitivity analysis, not a forecast.
+6. The scheduled bot applies fixed-fractional sizing, UTC day/week loss gates, drawdown, consecutive-loss, and correlation/exposure controls to new paper signals. Existing trades remain monitored and can be manually closed or adjusted through the **Paper signal actions** workflow. Open-trade P&L uses the latest live mark. The standalone ledger remains available for offline/lifecycle testing and is not a live broker ledger.
 
 ## Rules of the project
 1. The legacy engine stays the default. V2 first runs in `shadow` mode and is compared trade by trade.
@@ -32,7 +34,8 @@ Exchange trading is not implemented; `trading_enabled` is always forced off.
 5. Free GitHub limits apply: scheduled runs can be a few minutes late, and a static page cannot hold a login or a token.
 
 ## Roadmap
-Done: Phase 1 audit, Phase 2 configuration, Phase 3 alerts and scheduling, Phase 4 Signal Quality Engine V2 (shadow comparison),
-Config Center and engine comparison on the website, regression tests.
-Next: richer exit management (TP1-3, partial profit, trailing stop, breakeven), per-indicator parameters, chart patterns,
-risk limits (daily and weekly loss, drawdown), weekly and monthly reports, API health check workflow.
+Done: configuration and V2 engine comparison, paper lifecycle, UTC risk gates, fixed-fractional sizing, correlation controls,
+market-regime opposing-trade closures, chart entry/SL/TP/current-price overlays, manual paper action workflow,
+health/reconciliation/backup workflows, and regression tests.
+Next: real testnet transport and protected live approval; a static GitHub Pages site remains unable to provide secure
+Admin/Operator/Viewer login or mutate repository state without an authenticated action service.
