@@ -136,6 +136,40 @@ class EngineTests(unittest.TestCase):
         self.assertIn("daily loss limit", S.loss_gate(st)["reasons"])
         self.assertFalse(S.loss_gate({"history": []})["blocked"])
 
+    def test_portfolio_risk_gate_checks_unrealized_drawdown_and_losses(self):
+        st = {
+            "risk_accounting": {
+                "starting_balance": 10000.0,
+                "realized_pnl": -2000.0,
+                "peak_equity": 10000.0,
+            },
+            "open": {
+                "BTCUSDT": {"side": "BUY", "entry": 100.0, "sl": 95.0,
+                            "quantity": 1.0, "time": 1},
+            },
+            "history": [
+                {"closed": __import__("time").time(), "pnl": -5.0, "account_pnl": -500.0},
+                {"closed": __import__("time").time(), "pnl": -5.0, "account_pnl": -500.0},
+                {"closed": __import__("time").time(), "pnl": -5.0, "account_pnl": -500.0},
+            ],
+        }
+        series = [100.0] * 25
+        status = S.loss_gate(
+            st,
+            current_prices={"BTCUSDT": 90.0},
+            analysis_by_symbol={"BTCUSDT": {"d": {"c": series}}},
+            now=__import__("time").time(),
+        )
+        self.assertTrue(status["blocked"])
+        self.assertIn("drawdown limit", status["reasons"])
+        self.assertIn("consecutive-loss limit", status["reasons"])
+        self.assertLess(status["equity"], 10000)
+
+    def test_fixed_fractional_sizing_is_attached_to_new_paper_trades(self):
+        quantity = S.position_size(10000, S.FIXED_RISK_PCT, 100, 95,
+                                   max_exposure_pct=S.POSITION_MAX_EXPOSURE_PCT)
+        self.assertEqual(quantity, 10)
+
     def test_analysis_runs_on_many_random_series(self):
         for seed in range(40):
             r = S.analyze_full(candles(seed, drift=(seed % 5 - 2) * 0.001))

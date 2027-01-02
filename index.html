@@ -97,7 +97,7 @@ function render(){
   if(D.blocked)ch.push(`Portfolio limit held back ${D.blocked}`);
   if(D.engine&&D.engine!="legacy")ch.push(`Engine: ${D.engine}`);
   if(D.trading&&!D.trading.signals_enabled)ch.push("Signals switched off");
-  if(D.risk_gate&&D.risk_gate.blocked)ch.push(`Loss gate: ${D.risk_gate.reasons.join(", ")}`);
+  if(D.risk_gate&&D.risk_gate.blocked)ch.push(`Risk gate: ${D.risk_gate.reasons.join(", ")}`);
   if(D.config&&!D.config.ok)ch.push(`Config: ${D.config.errors.length} problem(s), see Config page`);
   ch.push("Paper signals only");
   if(m.fng!=null)ch.push(`Fear &amp; Greed ${m.fng} (${fng(m.fng)})`);
@@ -115,10 +115,13 @@ function health(){
 }
 function stats(){
   const s=D.stats,tp=s.tp||0,sl=s.sl||0,ex=s.exp||0,dec=tp+sl,wr=dec?tp/dec*100:null;
+  const risk=D.risk_gate||{};
   const g=o=>Object.entries(o||{}).map(([k,v])=>`${k} ${v.tp}–${v.sl}`).join(" · ");
   return `<section class="stats"><div class="big"><b>${wr==null?"–":wr.toFixed(0)+"%"}</b><small>win rate · break-even is 33% at 1:2</small></div><div class="kv">
   <span>Won / lost / expired</span><b>${tp} / ${sl} / ${ex}</b>
   <span>Net P/L (sum)</span><b class="${(s.pnl||0)<0?"nt":"ps"}">${sg(s.pnl||0)}</b>
+  ${Number.isFinite(risk.equity)?`<span>Estimated paper equity</span><b>${f(risk.equity)} USDT · ${sg(risk.drawdown_pct||0)}% drawdown</b>`:""}
+  ${Number.isFinite(risk.unrealized_pnl)?`<span>Open P/L (sized positions)</span><b>${sg(risk.unrealized_pnl)} USDT</b>`:""}
   ${g(s.sides)?`<span>Buy · Sell</span><b>${g(s.sides)}</b>`:""}${g(s.grades)?`<span>Grades</span><b>${g(s.grades)}</b>`:""}
   ${s.post_n?`<span>Fake-outs</span><b>${s.fake||0} of ${s.post_n}</b>`:""}</div></section>`;
 }
@@ -128,7 +131,8 @@ function sig(){
   const open=D.open.map(t=>{
     const p=px[t.sym]??t.entry,buy=t.side=="BUY",pl=buy?pc(p,t.entry):pc(t.entry,p);
     return `<button class="row ${buy?"buy":"sell"}" data-s="${t.sym}"><div class="r1"><span><b>${nm(t.sym)}</b><span class="tag ${buy?"buy":"sell"}">${t.side}</span><span class="tag ${t.grade}">${t.grade||""}</span></span><b class="${pl<0?"nt":"ps"}">${sg(pl)}</b></div>
-    <div class="r2">Entry ${f(t.entry)} · Stop ${f(t.sl)} (${sg(pc(t.sl,t.entry))}) · Target ${f(t.tp)} (${sg(pc(t.tp,t.entry))})</div></button>`}).join("");
+    <div class="r2">Entry ${f(t.entry)} · Stop ${f(t.sl)} (${sg(pc(t.sl,t.entry))}) · Target ${f(t.tp)} (${sg(pc(t.tp,t.entry))})</div>
+    ${Number.isFinite(t.quantity)?`<div class="r2">Paper size ${f(t.quantity)} units · planned stop risk ${f(t.risk_cash||0)} USDT${t.sizing_source=="estimated_legacy"?" · migrated estimate":""}</div>`:""}</button>`}).join("");
   const rated=[...D.rated].sort((a,b)=>b.total-a.total).map(r=>{
     const buy=r.side=="BUY";
     return `<button class="row ${buy?"buy":"sell"} ${r.ok?"":"off"}" data-s="${r.sym}"><div class="r1"><span><b>${nm(r.sym)}</b><span class="tag ${buy?"buy":"sell"}">${r.side}</span>${r.ok?`<span class="tag ${r.grade}">${r.grade}</span>`:""}</span><b>${r.total}%</b></div>

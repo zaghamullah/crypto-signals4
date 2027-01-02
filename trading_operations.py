@@ -3,6 +3,7 @@ import copy
 import hashlib
 import hmac
 import csv
+import datetime
 import io
 import json
 import math
@@ -72,8 +73,21 @@ class RiskEngine:
                  open_trades=None, now=None, correlation_groups=None):
         if account_equity <= 0 or starting_equity <= 0:
             raise ValueError("equity values must be positive")
+        now = time.time() if now is None else now
+
+        def closed_epoch(trade):
+            value = trade.get("closed_at")
+            if isinstance(value, (int, float)):
+                return float(value)
+            if isinstance(value, str):
+                try:
+                    return datetime.datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+                except ValueError:
+                    return 0.0
+            return 0.0
+
         drawdown = max(0.0, (starting_equity - account_equity) / starting_equity * 100)
-        ordered = sorted(closed_trades, key=lambda t: t.get("closed_at") or "")
+        ordered = sorted(closed_trades, key=closed_epoch)
         consecutive = 0
         for trade in reversed(ordered):
             if trade.get("pnl", 0) < 0:
@@ -84,7 +98,9 @@ class RiskEngine:
         reasons = []
         if drawdown >= self.max_drawdown_pct:
             reasons.append("drawdown limit")
+        cooldown_until = None
         if consecutive >= self.consecutive_loss_limit:
+            cooldown_until = closed_epoch(ordered[-1]) + self.cooldown_minutes * 60
             reasons.append("consecutive-loss limit")
 
         exposed = {}
@@ -93,9 +109,10 @@ class RiskEngine:
             symbol = trade["symbol"]
             group = correlation_groups.get(symbol, symbol)
             exposed[group] = exposed.get(group, 0.0) + trade.get("notional", 0.0)
+        exposure_pct = {}
         for group, notional in exposed.items():
-            exposure_pct = notional / starting_equity * 100
-            if exposure_pct > self.max_correlated_exposure_pct:
+            exposure_pct[group] = notional / starting_equity * 100
+            if exposure_pct[group] > self.max_correlated_exposure_pct:
                 reasons.append(f"correlated exposure: {group}")
 
         blocked = bool(reasons)
@@ -104,8 +121,10 @@ class RiskEngine:
             "reasons": reasons,
             "drawdown_pct": drawdown,
             "consecutive_losses": consecutive,
-            "cooldown_minutes": self.cooldown_minutes if blocked else 0,
-            "correlated_exposure_pct": exposed,
+            "cooldown_minutes": max(0, int((cooldown_until - now + 59) // 60))
+            if "consecutive-loss limit" in reasons else 0,
+            "cooldown_until": cooldown_until if "consecutive-loss limit" in reasons else None,
+            "correlated_exposure_pct": exposure_pct,
         }
 
 

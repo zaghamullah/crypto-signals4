@@ -59,7 +59,7 @@ _DERIV_BLOCKED = False
 
 import config_manager            # noqa: E402  (needs HERE and DATA_DIR)
 import signal_quality as SQ      # noqa: E402
-from trading_operations import RiskEngine  # noqa: E402
+from trading_operations import RiskEngine, position_size  # noqa: E402
 
 CFG, CFG_STATUS = config_manager.load(os.path.join(HERE, "config.json"), DATA_DIR)
 _se, _rm, _ex, _tr = CFG["signal_engine"], CFG["risk_management"], CFG["exit_management"], CFG["trading"]
@@ -71,6 +71,18 @@ MAX_OPEN, MAX_SAME_SIDE, MAX_SL_PCT, MAX_ALERTS = _rm["max_open"], _rm["max_same
 DAILY_LOSS_LIMIT_PCT = _rm["daily_loss_limit_pct"]
 WEEKLY_LOSS_LIMIT_PCT = _rm["weekly_loss_limit_pct"]
 PAPER_STARTING_BALANCE = _rm["paper_starting_balance"]
+FIXED_RISK_PCT = _rm["fixed_risk_pct"]
+POSITION_MAX_EXPOSURE_PCT = _rm["position_max_exposure_pct"]
+MAX_DRAWDOWN_PCT = _rm["max_drawdown_pct"]
+CONSECUTIVE_LOSS_LIMIT = _rm["consecutive_loss_limit"]
+RISK_COOLDOWN_MINUTES = _rm["cooldown_minutes"]
+CORRELATED_EXPOSURE_PCT = _rm["correlated_exposure_pct"]
+RISK_ENGINE = RiskEngine(
+    max_drawdown_pct=MAX_DRAWDOWN_PCT,
+    consecutive_loss_limit=CONSECUTIVE_LOSS_LIMIT,
+    cooldown_minutes=RISK_COOLDOWN_MINUTES,
+    max_correlated_exposure_pct=CORRELATED_EXPOSURE_PCT,
+)
 CAUTION_WINDOW, CAUTION_MAX_WIN = _rm["cautious_mode"]["window"], _rm["cautious_mode"]["max_win_rate"]
 CAUTION_MIN_TRADES = _rm["cautious_mode"]["min_trades"] if _rm["cautious_mode"]["enabled"] else 10 ** 9
 EXIT_MODE, RR, MIN_RR = _ex["exit_mode"], _ex["rr"], _ex["min_rr"]
@@ -842,6 +854,7 @@ def signal_block(t):
            f"💯 {abs(f['total'])}/100 {bar10(f['total'])} · 🔭 {t['mtf']['passed']}/{t['mtf']['avail']} timeframes\n"
            f"💰 <code>{fmt(t['entry'])}</code> · 🛑 <code>{fmt(t['sl'])}</code> ({pct(t['sl'], t['entry']):+.1f}%)"
            f" · 🎯 <code>{fmt(t['tp'])}</code> ({pct(t['tp'], t['entry']):+.1f}%)\n"
+           f"📐 Paper size: <code>{fmt(t['quantity'])}</code> units · planned stop risk <code>{fmt(t['risk_cash'])} USDT</code>\n"
            f"📝 " + "; ".join(html.escape(x[2]) for x in pros))
     if cons:
         txt += "\n⚠️ " + html.escape(cons[0][2])
@@ -937,7 +950,98 @@ def update_post(st):
     st["post"] = keep
 
 
+def _history_cash_pnl(trade, starting):
+    value = trade.get("account_pnl")
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    return float(trade.get("pnl", 0.0)) * starting / 100.0
+
+
+def initialize_risk_accounting(st):
+    """Keep account-level paper P&L across the bounded signal-history window."""
+    accounting = st.get("risk_accounting")
+    if not isinstance(accounting, dict) or accounting.get("starting_balance", 0) <= 0:
+        starting = max(float(PAPER_STARTING_BALANCE), 1.0)
+        closed = sorted((t for t in st.get("history", []) if t.get("closed") is not None),
+                        key=lambda t: t["closed"])
+        realized = 0.0
+        peak = starting
+        for trade in closed:
+            realized += _history_cash_pnl(trade, starting)
+            peak = max(peak, starting + realized)
+        accounting = {
+            "starting_balance": starting,
+            "realized_pnl": realized,
+            "peak_equity": peak,
+            "source": "migrated_history",
+        }
+        st["risk_accounting"] = accounting
+
+    for trade in st.get("open", {}).values():
+        if "quantity" not in trade:
+            trade["quantity"] = position_size(
+                accounting["starting_balance"], FIXED_RISK_PCT,
+                trade["entry"], trade["sl"],
+                max_exposure_pct=POSITION_MAX_EXPOSURE_PCT,
+            )
+            trade["risk_cash"] = trade["quantity"] * abs(trade["entry"] - trade["sl"])
+            trade["sizing_source"] = "estimated_legacy"
+    return accounting
+
+
+def _correlation(left, right):
+    if len(left) < 3 or len(right) < 3:
+        return None
+    a = [left[i] / left[i - 1] - 1 for i in range(1, len(left)) if left[i - 1] > 0]
+    b = [right[i] / right[i - 1] - 1 for i in range(1, len(right)) if right[i - 1] > 0]
+    n = min(len(a), len(b), 24)
+    if n < 20:
+        return None
+    a, b = a[-n:], b[-n:]
+    ma, mb = sum(a) / n, sum(b) / n
+    va = sum((x - ma) ** 2 for x in a)
+    vb = sum((x - mb) ** 2 for x in b)
+    if va == 0 or vb == 0:
+        return None
+    return sum((x - ma) * (y - mb) for x, y in zip(a, b)) / (va * vb) ** 0.5
+
+
+def correlation_groups(symbols, analysis_by_symbol, threshold=0.8):
+    """Group symbols whose latest closed 1h returns are strongly correlated."""
+    symbols = sorted(set(symbols))
+    parent = {symbol: symbol for symbol in symbols}
+
+    def find(symbol):
+        while parent[symbol] != symbol:
+            parent[symbol] = parent[parent[symbol]]
+            symbol = parent[symbol]
+        return symbol
+
+    def union(a, b):
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[max(ra, rb)] = min(ra, rb)
+
+    closes = {}
+    available = True
+    for symbol in symbols:
+        result = analysis_by_symbol.get(symbol)
+        values = result.get("d", {}).get("c") if isinstance(result, dict) else None
+        if not values or len(values) < 21:
+            available = False
+        else:
+            closes[symbol] = values[-25:]
+    for i, left in enumerate(symbols):
+        for right in symbols[i + 1:]:
+            if left in closes and right in closes:
+                corr = _correlation(closes[left], closes[right])
+                if corr is not None and abs(corr) >= threshold:
+                    union(left, right)
+    return {symbol: find(symbol) for symbol in symbols}, available
+
+
 def update_open_trades(st):
+    accounting = initialize_risk_accounting(st)
     items = list(st["open"].items())
     if not items:
         return 0
@@ -950,6 +1054,14 @@ def update_open_trades(st):
         kind, exit_p, mfe = res
         t = st["open"].pop(sym)
         pnl = pct(exit_p, t["entry"]) if t["side"] == "BUY" else pct(t["entry"], exit_p)
+        account_pnl = ((exit_p - t["entry"]) if t["side"] == "BUY" else (t["entry"] - exit_p)) * t["quantity"] \
+            if isinstance(t.get("quantity"), (int, float)) and not isinstance(t.get("quantity"), bool) \
+            else pnl * accounting["starting_balance"] / 100.0
+        accounting["realized_pnl"] += account_pnl
+        accounting["peak_equity"] = max(
+            accounting["peak_equity"],
+            accounting["starting_balance"] + accounting["realized_pnl"],
+        )
         st["stats"][kind] += 1
         st["stats"]["pnl"] = round(st["stats"]["pnl"] + pnl, 4)
         if t.get("grade"):
@@ -964,7 +1076,8 @@ def update_open_trades(st):
             st.setdefault("post", []).append({"sym": sym, "side": t["side"], "tp": t["tp"], "t": time.time()})
         hist = st.setdefault("history", [])
         hist.append({"sym": sym, "side": t["side"], "grade": t.get("grade"), "result": kind,
-                     "pnl": round(pnl, 3), "mfe": round(mfe, 3), "opened": int(t["time"]),
+                     "pnl": round(pnl, 3), "account_pnl": round(account_pnl, 2),
+                     "mfe": round(mfe, 3), "opened": int(t["time"]),
                      "closed": int(time.time()), "v2": t.get("v2"), **(t.get("feat") or {})})
         del hist[:-1000]                               # keep the last 1000 trades
         blocks.append(result_block(t, kind, exit_p, pnl, mfe))
@@ -1077,7 +1190,9 @@ def status_message(st, scanned, n_pre, n_sent, near, err_syms, skipped_vol, mode
             + (f"\n🌐 {' · '.join(mk)}" if mk else "")
             + (f"\n🛡 Cautious mode ON: only GREAT signals (last {mode['n']} trades: {mode['wins']} won)" if mode and mode["cautious"] else "")
             + ("\n🌙 Quiet hours: new signals paused" if quiet else "")
-            + (f"\n🛑 Loss gate: {', '.join(loss_risk['reasons'])}" if loss_risk and loss_risk["blocked"] else "")
+            + (f"\n🛑 Risk gate: {', '.join(loss_risk['reasons'])}" if loss_risk and loss_risk["blocked"] else "")
+            + (f"\n⏳ Consecutive-loss cooldown: {loss_risk['cooldown_minutes']} minute(s) remaining"
+               if loss_risk and loss_risk.get("cooldown_minutes", 0) else "")
             + (f"\n⛔ Portfolio limit held back {blocked} signal(s) (open {len(st['open'])}/{MAX_OPEN})" if blocked else "")
             + (f"\n🧭 No clean SMC level or reward too small: {skipped_rr} setup(s) skipped" if skipped_rr else "")
             + (f"\n🌪 Skipped as too volatile (stop wider than {MAX_SL_PCT:g}%): {skipped_vol}" if skipped_vol else "")
@@ -1135,39 +1250,82 @@ def guard_mode(st):
     return {"cautious": len(h) >= CAUTION_MIN_TRADES and wins / len(h) <= CAUTION_MAX_WIN, "wins": wins, "n": len(h)}
 
 
-def loss_gate(st):
-    """UTC daily/weekly paper-loss gate. Existing positions remain monitored and closed normally."""
-    now = datetime.datetime.now(datetime.timezone.utc)
+def loss_gate(st, current_prices=None, analysis_by_symbol=None, now=None):
+    """Enforce account loss, drawdown, cooldown and correlated-exposure gates."""
+    now = datetime.datetime.fromtimestamp(now or time.time(), datetime.timezone.utc)
     day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
     week_start = day_start - datetime.timedelta(days=day_start.weekday())
-    day_loss = week_loss = 0.0
-    starting = max(PAPER_STARTING_BALANCE, 1.0)
+    current_prices = current_prices or {}
+    analysis_by_symbol = analysis_by_symbol or {}
+    accounting = initialize_risk_accounting(st)
+    starting = max(accounting["starting_balance"], 1.0)
+    day_loss = week_loss = unrealized = 0.0
 
     for trade in st.get("history", []):
         if trade.get("closed") is None:
             continue
         closed = datetime.datetime.fromtimestamp(trade["closed"], datetime.timezone.utc)
-        pnl = float(trade.get("pnl", 0.0)) * starting / 100.0
+        pnl = _history_cash_pnl(trade, starting)
         if closed >= day_start:
             day_loss += pnl
         if closed >= week_start:
             week_loss += pnl
+
+    open_trades, open_symbols = [], list(st.get("open", {}))
+    for symbol, trade in st.get("open", {}).items():
+        quantity = trade.get("quantity", 0.0)
+        if not isinstance(quantity, (int, float)) or isinstance(quantity, bool) or quantity < 0:
+            quantity = 0.0
+        price = current_prices.get(symbol, trade["entry"])
+        if symbol in current_prices and quantity:
+            change = price - trade["entry"] if trade["side"] == "BUY" else trade["entry"] - price
+            unrealized += change * quantity
+        open_trades.append({
+            "symbol": symbol,
+            "notional": quantity * price,
+        })
+
+    correlation_map, correlation_data_available = correlation_groups(
+        open_symbols, analysis_by_symbol
+    ) if open_symbols else ({}, True)
+    closed_for_risk = [
+        {"pnl": _history_cash_pnl(trade, starting), "closed_at": trade.get("closed", 0)}
+        for trade in st.get("history", []) if trade.get("closed") is not None
+    ]
+    equity = starting + accounting["realized_pnl"] + unrealized
+    accounting["peak_equity"] = max(accounting.get("peak_equity", starting), equity)
+    risk_status = RISK_ENGINE.evaluate(
+        max(equity, 0.01), accounting["peak_equity"], closed_for_risk,
+        open_trades=open_trades, now=now.timestamp(),
+        correlation_groups=correlation_map,
+    )
 
     reasons = []
     if day_loss <= -starting * DAILY_LOSS_LIMIT_PCT / 100:
         reasons.append("daily loss limit")
     if week_loss <= -starting * WEEKLY_LOSS_LIMIT_PCT / 100:
         reasons.append("weekly loss limit")
+    reasons.extend(risk_status["reasons"])
+    if open_symbols and not correlation_data_available:
+        reasons.append("correlation data unavailable")
 
-    return {"blocked": bool(reasons), "reasons": reasons,
+    return {"blocked": bool(reasons), "reasons": list(dict.fromkeys(reasons)),
             "daily_pnl_pct": day_loss / starting * 100,
-            "weekly_pnl_pct": week_loss / starting * 100}
+            "weekly_pnl_pct": week_loss / starting * 100,
+            "realized_pnl": accounting["realized_pnl"],
+            "unrealized_pnl": unrealized,
+            "equity": equity,
+            "drawdown_pct": risk_status["drawdown_pct"],
+            "consecutive_losses": risk_status["consecutive_losses"],
+            "correlated_exposure_pct": risk_status["correlated_exposure_pct"],
+            "cooldown_minutes": risk_status["cooldown_minutes"]}
 
 
 def main():
     global STATE_REF
     st = load_state()
     STATE_REF = st
+    initialize_risk_accounting(st)
     closed_now = update_open_trades(st)
     update_post(st)
 
@@ -1177,13 +1335,15 @@ def main():
         st["macro"] = mac
     macro = st.get("macro")
     mode = guard_mode(st)
-    loss_risk = loss_gate(st)
     blocked = 0
 
     symbols = get_top_symbols()
     print(f"Analyzing {len(symbols)} coins ({INTERVAL})", flush=True)
     with ThreadPoolExecutor(max_workers=WORKERS) as ex:
         results = list(ex.map(stage1, symbols))
+    analysis_by_symbol = {sym: result for sym, result in results if isinstance(result, dict)}
+    current_prices = {sym: result["entry"] for sym, result in analysis_by_symbol.items()}
+    loss_risk = loss_gate(st, current_prices, analysis_by_symbol)
 
     coins = [{"s": sym, "p": r["entry"], "sc": r["score"],
               "pt": {k: max(-CAPS[k], min(CAPS[k], sum(p for p, _ in v))) for k, v in r["parts"].items()}}
@@ -1274,27 +1434,74 @@ def main():
     for t in st["open"].values():
         side_n[t["side"]] = side_n.get(t["side"], 0) + 1
     sent_now = []
+    accounting = initialize_risk_accounting(st)
+    account_equity = max(loss_risk["equity"], 0.01)
+    risk_open = []
+    for symbol, trade in st["open"].items():
+        quantity = trade.get("quantity", 0.0)
+        if not isinstance(quantity, (int, float)) or isinstance(quantity, bool) or quantity < 0:
+            quantity = 0.0
+        risk_open.append({
+            "symbol": symbol,
+            "notional": quantity * current_prices.get(symbol, trade["entry"]),
+        })
+    risk_groups, _ = correlation_groups(
+        list(st["open"]) + [c["sym"] for c in final], analysis_by_symbol
+    )
+    closed_for_risk = [
+        {"pnl": _history_cash_pnl(trade, accounting["starting_balance"]),
+         "closed_at": trade.get("closed", 0)}
+        for trade in st.get("history", []) if trade.get("closed") is not None
+    ]
     for c in final:                                   # portfolio caps: avoid piling into one direction
         if len(sent_now) >= MAX_ALERTS:
             break
         if open_n >= MAX_OPEN or side_n.get(c["side"], 0) >= MAX_SAME_SIDE:
             blocked += 1
             continue
+        entry = c["c1"]["entry"]
+        quantity = position_size(
+            account_equity, FIXED_RISK_PCT, entry, c["sl"],
+            max_exposure_pct=POSITION_MAX_EXPOSURE_PCT,
+        )
+        if quantity <= 0:
+            blocked += 1
+            continue
+        proposed = {"symbol": c["sym"], "notional": quantity * entry}
+        risk_check = RISK_ENGINE.evaluate(
+            account_equity, accounting["peak_equity"], closed_for_risk,
+            open_trades=risk_open + [proposed], now=time.time(),
+            correlation_groups=risk_groups,
+        )
+        if any(reason.startswith("correlated exposure:") for reason in risk_check["reasons"]):
+            blocked += 1
+            continue
+        c["quantity"] = quantity
+        c["risk_cash"] = quantity * abs(entry - c["sl"])
+        c["correlation_group"] = risk_groups.get(c["sym"], c["sym"])
         sent_now.append(c)
+        risk_open.append(proposed)
         open_n += 1
         side_n[c["side"]] = side_n.get(c["side"], 0) + 1
 
     blocks = []
     for c in sent_now:
         t = {"sym": c["sym"], "side": c["side"], "entry": c["c1"]["entry"], "sl": c["sl"], "tp": c["tp"],
-             "grade": c["grade"], "time": time.time(), "fin": c["fin"], "mtf": c["mtf"]}
+             "grade": c["grade"], "time": time.time(), "fin": c["fin"], "mtf": c["mtf"],
+             "quantity": c["quantity"], "risk_cash": c["risk_cash"],
+             "correlation_group": c["correlation_group"], "sizing_source": "planned"}
         sgn = c["fin"]["side_sign"]
         feat = {"score": abs(c["fin"]["total"]), "s1": abs(c["c1"]["score"]),
                 "parts": {k: v * sgn for k, v in c["fin"]["capped"].items()},
                 "layers": c["mtf"]["passed"], "layers_avail": c["mtf"]["avail"],
                 "killzone": 1 if c["fin"]["kz"] else 0, "hour": time.gmtime().tm_hour,
                 "stop_pct": round(abs(c["sl"] - c["c1"]["entry"]) / c["c1"]["entry"] * 100, 3)}
-        st["open"][c["sym"]] = {k: t[k] for k in ("sym", "side", "entry", "sl", "tp", "time", "grade")}
+        st["open"][c["sym"]] = {
+            k: t[k] for k in (
+                "sym", "side", "entry", "sl", "tp", "time", "grade",
+                "quantity", "risk_cash", "correlation_group", "sizing_source",
+            )
+        }
         st["open"][c["sym"]]["feat"] = feat
         if c.get("v2"):
             st["open"][c["sym"]]["v2"] = {"score": c["v2"]["score"], "verdict": c["v2"]["verdict"], "pass": c["v2"]["pass"]}
