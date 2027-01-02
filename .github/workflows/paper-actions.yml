@@ -52,8 +52,12 @@ jobs:
       - name: Load data branch
         run: |
           mkdir -p data
-          git fetch --depth=1 origin data
-          git archive FETCH_HEAD | tar -x -C data
+          if git ls-remote --exit-code --heads origin data >/dev/null 2>&1; then
+            git fetch --depth=1 origin data
+            git archive FETCH_HEAD | tar -x -C data
+          else
+            echo '{}' | python -c 'import json,sys; json.dump({"open":{}, "signals":{}, "history":[], "stats":{"tp":0,"sl":0,"exp":0,"pnl":0.0,"grades":{},"sides":{}}, "risk_accounting":{"starting_balance":10000.0,"realized_pnl":0.0,"peak_equity":10000.0}}, sys.stdout)' > data/state.json
+          fi
       - name: Apply paper action
         env:
           ACTION: ${{ inputs.action }}

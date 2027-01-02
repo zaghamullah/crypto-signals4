@@ -6,7 +6,7 @@ on:
     - cron: "17 * * * *"
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   reconcile:
@@ -54,6 +54,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          if [ ! -f data/reconciliation.json ]; then
+            echo "Nothing to publish."
+            exit 0
+          fi
           cd data
           rm -rf .git
           git init -q -b data

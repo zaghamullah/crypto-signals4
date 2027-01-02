@@ -2,9 +2,12 @@ name: Tests
 
 on:
   workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths: ["*.py", "*.html", "config*.json", "tests/**", ".github/workflows/*.yml"]
   push:
     branches: [main]
-    paths: ["*.py", "config*.json", "tests/**", ".github/workflows/tests.yml"]
+    paths: ["*.py", "*.html", "config*.json", "tests/**", ".github/workflows/*.yml"]
 
 permissions:
   contents: read
@@ -18,4 +21,25 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: python -m unittest discover -s tests -v
+      - name: Run Python regression tests
+        run: python -m unittest discover -s tests -v
+      - name: Compile Python sources
+        run: python -m compileall -q -x '(.git|__pycache__)' .
+      - name: Validate JSON and dashboard JavaScript
+        run: |
+          python - <<'PY'
+          import json
+          for p in ("config.json", "config.full.json", "config.schema.json"):
+              with open(p) as f:
+                  json.load(f)
+          print("JSON OK")
+          PY
+          node - <<'JS'
+          const fs = require("fs");
+          for (const file of ["index.html", "live.html", "config.html", "help.html"]) {
+            const html = fs.readFileSync(file, "utf8");
+            const scripts = [...html.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/gi)];
+            for (const match of scripts) new Function(match[1]);
+          }
+          console.log("JavaScript OK");
+          JS
